@@ -6,7 +6,6 @@ import '../../../data/repositories/providers.dart';
 import '../../../shared/format/display_number.dart';
 import '../../../shared/format/play_title.dart';
 import '../../../shared/widgets/app_pull_refresh.dart';
-import '../../../shared/widgets/emulator_safe_text_field.dart';
 import '../../../shared/widgets/page_app_bar.dart';
 import '../../wallet/widgets/date_range_filter.dart';
 import '../widgets/agent_ui.dart';
@@ -55,7 +54,6 @@ class _AgentReportQueryPageState extends ConsumerState<AgentReportQueryPage> {
   static const _pageSize = 20;
   final _issueCtrl = TextEditingController();
 
-  static const _sourceLabels = ['全部来源', 'Web直属', '房主飞单'];
   static const _sourceKeys = ['ALL', 'WEB_DIRECT', 'OWNER_FLIGHT'];
   static const _fallbackGames = <Map<String, String>>[
     {'type': 'JS_SC', 'typeName': '极速赛车'},
@@ -497,11 +495,6 @@ class _AgentReportQueryPageState extends ConsumerState<AgentReportQueryPage> {
         color: const Color(0xFFF2F2F2),
         child: Column(
           children: [
-            if (_drill.isNotEmpty || inTickets)
-              Padding(
-                padding: EdgeInsets.fromLTRB(12.w, 8.h, 12.w, 0),
-                child: _crumbBar(),
-              ),
             Padding(
               padding: EdgeInsets.fromLTRB(12.w, 8.h, 12.w, 0),
               child: _queryPanel(),
@@ -528,43 +521,54 @@ class _AgentReportQueryPageState extends ConsumerState<AgentReportQueryPage> {
     );
   }
 
-  /// 仅查询条件可展开/收起；总览与明细不在此面板内
+  /// 查询区。收起在面包屑右侧；返回上级在查询按钮前面。
   Widget _queryPanel() {
     final quickLabel = (_quick >= 0 && _quick < _quickItems.length) ? _quickItems[_quick].label : '';
+    final drilled = _drill.isNotEmpty || _ticketMemberId != null;
     return _surface(
       child: Column(
         children: [
-          GestureDetector(
-            onTap: () => setState(() => _panelOpen = !_panelOpen),
-            behavior: HitTestBehavior.opaque,
-            child: Row(
-              children: [
+          Row(
+            children: [
+              if (!_panelOpen)
                 Expanded(
-                  child: Text(
-                    _panelOpen
-                        ? '查询条件'
-                        : [
-                            if (quickLabel.isNotEmpty) quickLabel,
-                            '${_fmt(_start)} ~ ${_fmt(_end)}',
-                          ].join('  '),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 14.sp,
-                      fontWeight: FontWeight.w600,
-                      color: const Color(0xFF222222),
+                  child: GestureDetector(
+                    onTap: () => setState(() => _panelOpen = true),
+                    behavior: HitTestBehavior.opaque,
+                    child: Text(
+                      [
+                        if (quickLabel.isNotEmpty) quickLabel,
+                        '${_fmt(_start)} ~ ${_fmt(_end)}',
+                      ].join('  '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14.sp,
+                        fontWeight: FontWeight.w600,
+                        color: const Color(0xFF222222),
+                      ),
                     ),
                   ),
+                )
+              else if (drilled)
+                Expanded(child: _crumbBar())
+              else
+                const Spacer(),
+              GestureDetector(
+                onTap: () => setState(() => _panelOpen = !_panelOpen),
+                behavior: HitTestBehavior.opaque,
+                child: Padding(
+                  padding: EdgeInsets.only(left: 8.w),
+                  child: Text(
+                    _panelOpen ? '收起' : '展开',
+                    style: TextStyle(fontSize: 13.sp, color: const Color(0xFF4A90D9), fontWeight: FontWeight.w600),
+                  ),
                 ),
-                Text(
-                  _panelOpen ? '收起' : '展开',
-                  style: TextStyle(fontSize: 13.sp, color: const Color(0xFF4A90D9), fontWeight: FontWeight.w600),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
           if (_panelOpen) ...[
-            SizedBox(height: 10.h),
+            SizedBox(height: 5.h),
             _filterFields(),
           ],
         ],
@@ -654,7 +658,7 @@ class _AgentReportQueryPageState extends ConsumerState<AgentReportQueryPage> {
       children: [
         Wrap(
           spacing: 8.w,
-          runSpacing: 8.h,
+          runSpacing: 4.h,
           children: [
             for (var i = 0; i < _quickItems.length; i++)
               AgentReportQuickBtn(
@@ -664,19 +668,17 @@ class _AgentReportQueryPageState extends ConsumerState<AgentReportQueryPage> {
               ),
           ],
         ),
-        SizedBox(height: 12.h),
+        SizedBox(height: 6.h),
         Row(children: [
           Expanded(child: _dateField(_start, () => _pickDate(isStart: true))),
           SizedBox(width: 8.w),
           Expanded(child: _dateField(_end, () => _pickDate(isStart: false))),
         ]),
-        SizedBox(height: 12.h),
-        _issueField(),
-        SizedBox(height: 12.h),
+        SizedBox(height: 6.h),
         Row(children: [
           Expanded(child: _dropField(_gameLabel, _pickGame)),
           SizedBox(width: 8.w),
-          Expanded(child: _dropField(_sourceLabels[_sourceIndex], _pickSource)),
+          _backLevelButton(),
           SizedBox(width: 8.w),
           GestureDetector(
             onTap: _search,
@@ -705,11 +707,6 @@ class _AgentReportQueryPageState extends ConsumerState<AgentReportQueryPage> {
     final labels = ['全部游戏', ..._gameOptions.map((e) => e['typeName'] ?? e['type'] ?? '')];
     final i = await _pickSheet(labels, _gameIndex);
     if (i != null) setState(() => _gameIndex = i);
-  }
-
-  Future<void> _pickSource() async {
-    final i = await _pickSheet(_sourceLabels, _sourceIndex);
-    if (i != null) setState(() => _sourceIndex = i);
   }
 
   Future<int?> _pickSheet(List<String> labels, int selected) {
@@ -763,20 +760,24 @@ class _AgentReportQueryPageState extends ConsumerState<AgentReportQueryPage> {
             style: TextStyle(fontSize: 12.sp, color: AppColors.textSecondary),
           ),
         ),
-        SizedBox(width: 8.w),
-        TextButton(
-          onPressed: _popDrill,
-          style: TextButton.styleFrom(
-            padding: EdgeInsets.symmetric(horizontal: 10.w, vertical: 4.h),
-            minimumSize: Size.zero,
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            foregroundColor: AppColors.navBlue,
-            side: BorderSide(color: AgentChrome.cardBorder),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8.r)),
-          ),
-          child: Text('返回上级', style: TextStyle(fontSize: 12.sp, fontWeight: FontWeight.w600)),
-        ),
       ],
+    );
+  }
+
+  Widget _backLevelButton() {
+    final drilled = _drill.isNotEmpty || _ticketMemberId != null;
+    return TextButton(
+      onPressed: drilled ? _popDrill : null,
+      style: TextButton.styleFrom(
+        padding: EdgeInsets.symmetric(horizontal: 8.w),
+        minimumSize: Size(0, 40.h),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        foregroundColor: drilled ? AppColors.navBlue : AppColors.textHint,
+        disabledForegroundColor: AppColors.textHint,
+        side: BorderSide(color: drilled ? AgentChrome.cardBorder : const Color(0xFFE3E8EF)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8.r)),
+      ),
+      child: Text('返回上级', style: TextStyle(fontSize: 12.sp, fontWeight: FontWeight.w600)),
     );
   }
 
@@ -1363,30 +1364,6 @@ class _AgentReportQueryPageState extends ConsumerState<AgentReportQueryPage> {
           ),
           Icon(Icons.keyboard_arrow_down, size: 18.sp, color: AppColors.textHint),
         ]),
-      ),
-    );
-  }
-
-  Widget _issueField() {
-    return Container(
-      height: 40.h,
-      padding: EdgeInsets.symmetric(horizontal: 10.w),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF7F9FC),
-        borderRadius: BorderRadius.circular(10.r),
-        border: Border.all(color: const Color(0xFFE3E8EF)),
-      ),
-      alignment: Alignment.center,
-      child: EmulatorSafeTextField(
-        controller: _issueCtrl,
-        style: TextStyle(fontSize: 13.sp, color: AppColors.textPrimary),
-        decoration: InputDecoration(
-          hintText: '期号',
-          hintStyle: TextStyle(fontSize: 13.sp, color: AppColors.textHint),
-          border: InputBorder.none,
-          isDense: true,
-          contentPadding: EdgeInsets.zero,
-        ),
       ),
     );
   }
