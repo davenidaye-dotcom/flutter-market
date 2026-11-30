@@ -1,8 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
+import 'package:go_router/go_router.dart';
+import '../../../config/env/env_config.dart';
+import '../../../config/router/route_paths.dart';
 import '../../../config/theme/app_colors.dart';
 import '../../../core/network/session_store.dart';
 import '../../../data/repositories/providers.dart';
@@ -248,47 +252,139 @@ class _LotteryHallPageState extends ConsumerState<LotteryHallPage>
                   child: !ready
                       ? const AppPageLoading()
                       : loadError != null
-                          ? Center(
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
+                          ? ListView(
+                              padding: EdgeInsets.fromLTRB(12.w, 8.h, 12.w, 12.h),
+                              children: [
+                                _HallGameBanner(roomId: widget.roomId),
+                                SizedBox(height: 16.h),
+                                Center(
+                                  child: Text(
                                     loadError,
                                     style: TextStyle(fontSize: 14.sp, color: Colors.white),
                                   ),
-                                  SizedBox(height: 12.h),
-                                  FilledButton(
+                                ),
+                                SizedBox(height: 12.h),
+                                Center(
+                                  child: FilledButton(
                                     onPressed: () => ref
                                         .read(roomLotteryLiveProvider(widget.roomId).notifier)
                                         .retryLoad(),
                                     child: const Text('重试'),
                                   ),
-                                ],
-                              ),
+                                ),
+                              ],
                             )
-                          : gameIds.isEmpty
-                              ? Center(
-                                  child: Text(
-                                    '暂无彩种',
-                                    style: TextStyle(fontSize: 14.sp, color: Colors.white),
-                                  ),
-                                )
-                              : ListView.separated(
+                          : ListView.separated(
                           key: PageStorageKey<String>('lottery-hall-${widget.roomId}'),
                           padding: EdgeInsets.fromLTRB(12.w, 8.h, 12.w, 12.h),
-                          itemCount: gameIds.length,
+                          itemCount: gameIds.length + 1,
                           separatorBuilder: (_, _) => SizedBox(height: 10.h),
-                          itemBuilder: (_, i) => _GameCard(
-                            roomId: widget.roomId,
-                            gameId: gameIds[i],
-                            countdownActive: !_chatVisible,
-                            onTap: () => _openChat(gameIds[i]),
-                          ),
+                          itemBuilder: (_, i) {
+                            if (i == 0) {
+                              return _HallGameBanner(roomId: widget.roomId);
+                            }
+                            return _GameCard(
+                              roomId: widget.roomId,
+                              gameId: gameIds[i - 1],
+                              countdownActive: !_chatVisible,
+                              onTap: () => _openChat(gameIds[i - 1]),
+                            );
+                          },
                         ),
                 ),
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _HallGameBanner extends ConsumerStatefulWidget {
+  const _HallGameBanner({required this.roomId});
+
+  final String roomId;
+
+  @override
+  ConsumerState<_HallGameBanner> createState() => _HallGameBannerState();
+}
+
+class _HallGameBannerState extends ConsumerState<_HallGameBanner> {
+  bool _ready = false;
+  bool _visible = false;
+  Timer? _poll;
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(_load);
+    _poll = Timer.periodic(const Duration(seconds: 8), (_) {
+      if (mounted && _visible) _load();
+    });
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    var bound = false;
+    try {
+      final host = ref.read(authSessionProvider.select((s) => s.isHostSide));
+      if (host) {
+        final room = await ref.read(ownerRepositoryProvider).getRoom();
+        bound = room['gameBound'] == true || room['gameBound'] == 1;
+        EnvConfig.applyGameHallAccess(
+          url: room['hallUrl']?.toString(),
+          cookie: room['hallCookie']?.toString(),
+          cookieDomain: room['hallCookieDomain']?.toString(),
+        );
+      } else {
+        final room = await ref.read(roomRepositoryProvider).verifyRoom(widget.roomId);
+        bound = room.gameBound;
+        EnvConfig.applyGameHallAccess(
+          url: room.hallUrl,
+          cookie: room.hallCookie,
+          cookieDomain: room.hallCookieDomain,
+        );
+      }
+      debugPrint('[vg-hall] room host=$host bound=$bound ${EnvConfig.hallAccessTrace()}');
+    } catch (e) {
+      debugPrint('[vg-hall] verify fail $e');
+      bound = false;
+    }
+    if (!mounted) return;
+    setState(() => _ready = true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final current = ModalRoute.of(context)?.isCurrent ?? true;
+    final ticking = TickerMode.of(context);
+    final show = current && ticking;
+    if (show && !_visible) {
+      Future.microtask(_load);
+    }
+    _visible = show;
+    if (!_ready) return const SizedBox.shrink();
+    return GestureDetector(
+      onTap: () => context.push(RoutePaths.videoGameTransfer(widget.roomId)),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8.r),
+        child: AspectRatio(
+          aspectRatio: 16 / 9,
+          child: Image.asset(
+            'assets/brand/video-game-hall-entry.jpg',
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => Container(
+              color: const Color(0xFF12325A),
+              alignment: Alignment.center,
+              child: Text('娱乐游戏', style: TextStyle(color: Colors.white, fontSize: 18.sp)),
+            ),
+          ),
         ),
       ),
     );

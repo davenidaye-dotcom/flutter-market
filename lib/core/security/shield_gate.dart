@@ -17,9 +17,18 @@ class ShieldGate {
   /// 只放进 HTTP Host，不拿去解析，也不传给四层要端口。
   static const ruleHost = 'www.demo.com';
 
+  /// 游戏机规则名。和 demo 一样不解析，只给 SDK 要 80 端口、HTTP Host。
+  static const gameRuleHost = 'www.vg-game.com';
+  static const gameRulePort = 80;
+
   static void attachRuleHost(Map<String, dynamic> headers) {
     if (EnvConfig.environment != AppEnvironment.pro) return;
     headers['host'] = ruleHost;
+  }
+
+  static void attachGameRuleHost(Map<String, dynamic> headers) {
+    if (EnvConfig.environment != AppEnvironment.pro) return;
+    headers['host'] = gameRuleHost;
   }
 
   static ShieldStatus status = ShieldStatus.pending;
@@ -32,6 +41,7 @@ class ShieldGate {
   static var _inited = false;
   static var _needReinit = false;
   static ({String ip, int port})? _last;
+  static ({String ip, int port})? _gameLast;
   static final List<void Function()> _portListeners = [];
 
   static void addPortListener(void Function() listener) {
@@ -120,6 +130,31 @@ class ShieldGate {
       status = ShieldStatus.failed;
       _armPortRetry();
       return null;
+    }
+  }
+
+  /// 游戏机本机 HTTP。127.0.0.1 写成 localhost，方便 Android 明文白名单命中。
+  static String? gameHttpUrl(({String ip, int port})? endpoint) {
+    if (endpoint == null) return null;
+    final ip = endpoint.ip;
+    final host = ip == '127.0.0.1' || ip == '::1' ? 'localhost' : ip;
+    return 'http://$host:${endpoint.port}';
+  }
+
+  /// 游戏机：www.vg-game.com + 80 的本机监听。不要拿瑞丰 443 那个口去进桌。
+  static Future<({String ip, int port})?> gameLocalEndpoint() async {
+    if (EnvConfig.environment != AppEnvironment.pro) return null;
+    await start();
+    if (!_inited) return _gameLast;
+    try {
+      final endpoint = await _readEndpoint(
+        host: gameRuleHost,
+        remotePort: gameRulePort,
+      );
+      if (endpoint != null) _gameLast = endpoint;
+      return endpoint ?? _gameLast;
+    } catch (_) {
+      return _gameLast;
     }
   }
 
@@ -250,10 +285,14 @@ class ShieldGate {
     }
   }
 
-  static Future<({String ip, int port})?> _readEndpoint() async {
-    final raw = await _channel
-        .invokeMapMethod<String, dynamic>('localPort', '')
-        .timeout(_budget);
+  static Future<({String ip, int port})?> _readEndpoint({
+    String host = '',
+    int remotePort = 443,
+  }) async {
+    final raw = await _channel.invokeMapMethod<String, dynamic>('localPort', {
+      'host': host,
+      'port': remotePort,
+    }).timeout(_budget);
     final ip = raw?['ip']?.toString() ?? '';
     final portValue = raw?['port'];
     final port = portValue is int ? portValue : int.tryParse('$portValue') ?? -1;

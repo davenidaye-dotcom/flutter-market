@@ -7,4 +7,9 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <!-- 游戏盾本机口是 HTTP。只放行回环，不放开公网明文。 -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="true">localhost</domain>
+    </domain-config>
 </network-security-config>

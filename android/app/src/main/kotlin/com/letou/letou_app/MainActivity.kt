@@ -18,6 +18,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.android.RenderMode
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
@@ -40,7 +41,7 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "init" -> result.success(shieldInit())
-                    "localPort" -> result.success(shieldLocalPort(call.arguments as? String ?: ""))
+                    "localPort" -> result.success(shieldLocalPort(call))
                     "stop" -> result.success(shieldStop())
                     "reinit" -> result.success(false)
                     else -> result.notImplemented()
@@ -198,13 +199,22 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun shieldLocalPort(host: String): Map<String, Any>? {
+    private fun shieldLocalPort(call: MethodCall): Map<String, Any>? {
         if (CloudPhoneGate.blocked(applicationContext)) return null
         if (!shieldReady()) return null
+        var host = ""
+        var port = 443
+        when (val args = call.arguments) {
+            is String -> host = args
+            is Map<*, *> -> {
+                host = args["host"]?.toString() ?: ""
+                port = (args["port"] as? Number)?.toInt() ?: 443
+            }
+        }
         return try {
             val conn = Class.forName("com.cf.msc.sdk.AppVest")
                 .getMethod("getServerIPAndPort", String::class.java, Int::class.javaPrimitiveType!!)
-                .invoke(null, host, 443) ?: return null
+                .invoke(null, host, port) ?: return null
             val ip = conn.javaClass.getMethod("getServerIp").invoke(conn) as? String
             val portValue = conn.javaClass.getMethod("getServerPort").invoke(conn)
             val port = (portValue as? Number)?.toInt() ?: -1

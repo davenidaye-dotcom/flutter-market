@@ -42,6 +42,10 @@ class RoomRepository {
       status: map['status']?.toString(),
       betConfirm: map['betConfirm'] == true || map['betConfirm'] == 1,
       showQuick: _showQuickOn(map['showQuick']),
+      gameBound: map['gameBound'] == true || map['gameBound'] == 1,
+      hallUrl: map['hallUrl']?.toString(),
+      hallCookie: map['hallCookie']?.toString(),
+      hallCookieDomain: map['hallCookieDomain']?.toString(),
     );
     SessionStore.instance.rememberRoom(
       roomCode: room.roomCode,

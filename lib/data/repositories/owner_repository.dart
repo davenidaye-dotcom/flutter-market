@@ -630,6 +630,10 @@ class OwnerRepository {
     await _client.post('/owner/feipan/unbind');
   }
 
+  Future<void> saveGameShare(int sharePct) async {
+    await _client.put('/owner/feipan/game-share', data: {'sharePct': sharePct});
+  }
+
   /// 飞单总开关 / 彩种开关 / 飞单比例 / 起飞金额（起飞金额仅保存，飞单不读取）。
   Future<void> updateFeipanFlightSwitch({
     bool? flightEnabled,

@@ -27,6 +27,7 @@ class _FlyHubPageState extends ConsumerState<FlyHubPage> {
   Map<String, dynamic> _status = {};
   Map<String, dynamic> _credit = {};
   List<Map<String, dynamic>> _games = [];
+  int _gameSharePct = 0;
   bool _loading = true;
   bool _busy = false;
 
@@ -60,6 +61,7 @@ class _FlyHubPageState extends ConsumerState<FlyHubPage> {
         _status = status;
         _credit = credit;
         _games = _gamesOf(status['games']);
+        _gameSharePct = _sharePctOf(status['gameSharePct']);
         _loading = false;
       });
     } catch (e) {
@@ -314,6 +316,8 @@ class _FlyHubPageState extends ConsumerState<FlyHubPage> {
                 SizedBox(height: 16.h),
                 _sectionTitle('游戏飞单配置'),
                 SizedBox(height: 8.h),
+                _gameShareCard(),
+                SizedBox(height: 8.h),
                 if (_games.isEmpty)
                   HostWhiteCard(
                     child: Text(
@@ -490,6 +494,97 @@ class _FlyHubPageState extends ConsumerState<FlyHubPage> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  int _sharePctOf(dynamic v) {
+    final n = v is int ? v : int.tryParse('$v') ?? 0;
+    if (n < 0) return 0;
+    if (n > 30) return 30;
+    return n;
+  }
+
+  Future<void> _editGameShare() async {
+    if (_busy) return;
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) {
+        return Container(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(16.r)),
+          ),
+          child: Column(
+            children: [
+              Padding(
+                padding: EdgeInsets.fromLTRB(16.w, 14.h, 16.w, 8.h),
+                child: Text('游戏占成', style: TextStyle(fontSize: 16.sp, fontWeight: FontWeight.w700)),
+              ),
+              Text('房主留下 0%～30%，其余飞给绑定会员，必须飞',
+                  style: TextStyle(fontSize: 12.sp, color: AppColors.textSecondary)),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: 31,
+                  itemBuilder: (_, i) {
+                    final selected = i == _gameSharePct;
+                    return ListTile(
+                      title: Text('$i%'),
+                      selected: selected,
+                      trailing: selected ? Icon(Icons.check, color: AppColors.navBlue, size: 18.sp) : null,
+                      onTap: () => Navigator.pop(ctx, i),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (picked == null || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await ref.read(ownerRepositoryProvider).saveGameShare(picked);
+      if (!mounted) return;
+      setState(() => _gameSharePct = picked);
+      AppToast.success('已保存');
+    } catch (e) {
+      AppToast.error(e.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _gameShareCard() {
+    return HostWhiteCard(
+      padding: EdgeInsets.fromLTRB(12.w, 8.h, 8.w, 12.h),
+      child: Row(
+        children: [
+          _iconBubble(Icons.videogame_asset_outlined, const Color(0xFF5B8DEF)),
+          SizedBox(width: 10.w),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('游戏 / 电子游戏', style: TextStyle(fontSize: 15.sp, fontWeight: FontWeight.w600)),
+                Text('必须飞 · 只设占成', style: TextStyle(fontSize: 11.sp, color: AppColors.textHint)),
+              ],
+            ),
+          ),
+          SizedBox(
+            width: 120.w,
+            child: _configChip(
+              icon: Icons.percent,
+              label: '占成',
+              value: '$_gameSharePct%',
+              onTap: _editGameShare,
+            ),
+          ),
+        ],
       ),
     );
   }

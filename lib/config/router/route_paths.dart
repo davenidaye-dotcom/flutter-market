@@ -14,6 +14,9 @@ abstract final class RoutePaths {
   static String roomProfile(String roomId) => '/room/$roomId/profile';
   static String chatBet(String roomId, String gameId) => '/room/$roomId/chat/$gameId';
   static String marketBet(String roomId, String gameId) => '/room/$roomId/chat/$gameId/market';
+  static String videoGame(String roomId) => '/room/$roomId/video-game';
+  static String videoGameTransfer(String roomId) => '/room/$roomId/video-game/transfer';
+  static String agentGameReports(String roomId) => '/agent/$roomId/game-reports';
 
   /// 钱包子页（全屏，无底部 Tab）
   static String applyRecords(String roomId) => '/room/$roomId/records/apply';

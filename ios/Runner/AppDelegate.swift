@@ -21,8 +21,19 @@ import UIKit
       case "init":
         result(Self.shieldInit())
       case "localPort":
-        let host = call.arguments as? String ?? ""
-        result(Self.shieldLocalPort(host))
+        var host = ""
+        var port = 443
+        if let text = call.arguments as? String {
+          host = text
+        } else if let map = call.arguments as? [String: Any] {
+          host = map["host"] as? String ?? ""
+          if let n = map["port"] as? NSNumber {
+            port = n.intValue
+          } else if let n = map["port"] as? Int {
+            port = n
+          }
+        }
+        result(Self.shieldLocalPort(host, port: port))
       case "stop":
         result(ShieldStop() == 0)
       case "reinit":
@@ -47,12 +58,12 @@ import UIKit
     return ShieldInit(key, uuid) == 0
   }
 
-  private static func shieldLocalPort(_ host: String) -> [String: Any]? {
+  private static func shieldLocalPort(_ host: String, port remotePort: Int) -> [String: Any]? {
     guard shieldSecrets() != nil else { return nil }
     var ip = [CChar](repeating: 0, count: 32)
     var port: Int32 = -1
     let rc = ip.withUnsafeMutableBufferPointer { buf in
-      ShieldLocalPort(buf.baseAddress, 32, &port, host)
+      ShieldLocalPort(buf.baseAddress, 32, &port, host as NSString, Int32(remotePort))
     }
     let text = String(cString: ip)
     if rc != 0 || port <= 0 || text.isEmpty {

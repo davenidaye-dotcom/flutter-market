@@ -9,8 +9,9 @@ int ShieldInit(NSString *accessKey, NSString *uuid) {
     return -1;
 }
 
-int ShieldLocalPort(char *ipOut, int ipLen, int *portOut, NSString *host) {
+int ShieldLocalPort(char *ipOut, int ipLen, int *portOut, NSString *host, int remotePort) {
     (void)host;
+    (void)remotePort;
     if (ipOut != NULL && ipLen > 0) {
         ipOut[0] = '\0';
     }
@@ -48,13 +49,16 @@ int ShieldInit(NSString *accessKey, NSString *uuid) {
     return [ShieldVest() init:accessKey uuid:uuid];
 }
 
-int ShieldLocalPort(char *ipOut, int ipLen, int *portOut, NSString *host) {
+int ShieldLocalPort(char *ipOut, int ipLen, int *portOut, NSString *host, int remotePort) {
     security_connection_t conn;
     memset(&conn, 0, sizeof(conn));
     if (host == nil) {
         host = @"";
     }
-    int rc = [ShieldVest() getServerIPAndPort:&conn host:host port:443];
+    if (remotePort <= 0) {
+        remotePort = 443;
+    }
+    int rc = [ShieldVest() getServerIPAndPort:&conn host:host port:remotePort];
     if (rc != 0 || conn.port <= 0 || conn.ip[0] == '\0') {
         return -1;
     }

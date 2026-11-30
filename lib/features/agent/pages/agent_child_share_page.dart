@@ -26,6 +26,7 @@ class AgentChildSharePage extends ConsumerStatefulWidget {
 class _AgentChildSharePageState extends ConsumerState<AgentChildSharePage> {
   bool _loading = true;
   bool _saving = false;
+  int _tab = 0;
   List<Map<String, dynamic>> _rows = [];
   bool _member = false;
   /// gameType → 占成（上级占这个账号）
@@ -40,6 +41,9 @@ class _AgentChildSharePageState extends ConsumerState<AgentChildSharePage> {
     'TW_BG_H': '宾果赛车(后)',
     'JS_FT': '极速飞艇',
     'CA_PC28': '加拿大PC28',
+    'FISH': '捕鱼',
+    'SLOT': '电子游戏',
+    'CARD': '棋牌',
   };
 
   @override
@@ -61,9 +65,14 @@ class _AgentChildSharePageState extends ConsumerState<AgentChildSharePage> {
   Future<void> _load() async {
     setState(() => _loading = true);
     try {
-      final rows = await ref.read(agentRepositoryProvider).getChildShare(widget.accountId);
+      final repo = ref.read(agentRepositoryProvider);
+      final rows = _tab == 0
+          ? await repo.getChildShare(widget.accountId)
+          : await repo.getChildGameShare(widget.accountId);
       if (!mounted) return;
-      final live = rows.where((r) => agentLiveGameTypes.contains(_gt(r))).toList();
+      final live = _tab == 0
+          ? rows.where((r) => agentLiveGameTypes.contains(_gt(r))).toList()
+          : rows;
       final use = live.isEmpty ? rows : live;
       final member = use.isNotEmpty && _isMemberRow(use.first);
       _own.clear();
@@ -148,7 +157,12 @@ class _AgentChildSharePageState extends ConsumerState<AgentChildSharePage> {
           'childMaxShare': childMax,
         });
       }
-      await ref.read(agentRepositoryProvider).saveChildShare(widget.accountId, payload);
+      final repo = ref.read(agentRepositoryProvider);
+      if (_tab == 0) {
+        await repo.saveChildShare(widget.accountId, payload);
+      } else {
+        await repo.saveChildGameShare(widget.accountId, payload);
+      }
       AppToast.success('占成已保存');
       await _load();
     } catch (e) {
@@ -206,6 +220,14 @@ class _AgentChildSharePageState extends ConsumerState<AgentChildSharePage> {
         children: [
           AgentBackTitle(title: '账户管理 / ${widget.title} 占成设置'),
           Padding(
+            padding: EdgeInsets.fromLTRB(12.w, 0, 12.w, 4.h),
+            child: Row(
+              children: [
+                _shareTab('彩票', 0),
+              ],
+            ),
+          ),
+          Padding(
             padding: EdgeInsets.fromLTRB(12.w, 4.h, 12.w, 8.h),
             child: Row(
               children: [
@@ -260,6 +282,46 @@ class _AgentChildSharePageState extends ConsumerState<AgentChildSharePage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _shareTab(String label, int i, {bool enabled = true}) {
+    final on = _tab == i;
+    return Expanded(
+      child: GestureDetector(
+        onTap: !enabled || _loading
+            ? (enabled ? null : () => AppToast.error('会员不设游戏占成'))
+            : () {
+                if (_tab == i) return;
+                setState(() => _tab = i);
+                _load();
+              },
+        child: Container(
+          height: 34.h,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: !enabled
+                ? const Color(0xFFE8E8E8)
+                : on
+                    ? AppColors.navBlue
+                    : Colors.white,
+            border: Border.all(color: enabled ? AgentChrome.cardBorder : const Color(0xFFCCCCCC)),
+            borderRadius: BorderRadius.circular(6.r),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 13.sp,
+              color: !enabled
+                  ? AppColors.textSecondary
+                  : on
+                      ? Colors.white
+                      : AgentChrome.ink,
+              fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+            ),
+          ),
+        ),
       ),
     );
   }

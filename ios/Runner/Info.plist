@@ -30,6 +30,8 @@
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<true/>
 	</dict>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于保存客服相关图片</string>

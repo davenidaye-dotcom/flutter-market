@@ -46,7 +46,10 @@ import '../../features/host/pages/room/host_odds_limits_page.dart';
 import '../../features/host/pages/room/host_operation_logs_page.dart';
 import '../../features/host/pages/room/host_room_settings_page.dart';
 import '../../features/lottery/pages/chat_bet_page.dart';
+import '../../features/lottery/pages/game_transfer_page.dart';
+import '../../features/lottery/pages/game_webview_page.dart';
 import '../../features/lottery/pages/lottery_hall_page.dart';
+import '../../features/agent/pages/agent_game_report_page.dart';
 import '../../features/lottery/pages/market_bet_page.dart';
 import '../../features/profile/pages/change_password_page.dart';
 import '../../features/profile/pages/personal_settings_page.dart';
@@ -211,6 +214,21 @@ final routerProvider = Provider<GoRouter>((ref) {
             ],
           ),
         ],
+      ),
+
+      GoRoute(
+        path: '/room/:roomId/video-game/transfer',
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (_, state) => GameTransferPage(
+          roomId: state.pathParameters['roomId']!,
+        ),
+      ),
+      GoRoute(
+        path: '/room/:roomId/video-game',
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (_, state) => GameWebViewPage(
+          roomId: state.pathParameters['roomId']!,
+        ),
       ),
 
       // 全屏：push 到根 Navigator，底下 Shell（彩种列表）保持挂载
@@ -482,6 +500,10 @@ final routerProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: 'reports',
                 builder: (_, state) => AgentReportQueryPage(roomId: state.pathParameters['roomId']!),
+              ),
+              GoRoute(
+                path: 'game-reports',
+                builder: (_, state) => AgentGameReportPage(roomId: state.pathParameters['roomId']!),
               ),
               GoRoute(
                 path: 'quota',

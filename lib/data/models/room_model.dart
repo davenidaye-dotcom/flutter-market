@@ -12,6 +12,10 @@ class RoomModel {
     this.betConfirm = false,
     this.showQuick = true,
     this.playMode = 'REAL',
+    this.gameBound = false,
+    this.hallUrl,
+    this.hallCookie,
+    this.hallCookieDomain,
   });
 
   /// Room code used in routes (e.g. 679010)
@@ -42,6 +46,14 @@ class RoomModel {
   /// 当前账号在该房的玩法：REAL / TRIAL / ATMOSPHERE
   final String playMode;
 
+  /// 已绑定代理会员时大厅才展示游戏入口
+  final bool gameBound;
+
+  /// 服务端下发的 OSS 大厅地址。不要写进编译参数。
+  final String? hallUrl;
+  final String? hallCookie;
+  final String? hallCookieDomain;
+
   bool get isTrial => playMode.toUpperCase() == 'TRIAL';
 
   bool get requiresEnterAudit {
@@ -68,6 +80,10 @@ class RoomModel {
         betConfirm: json['betConfirm'] == true || json['betConfirm'] == 1,
         showQuick: json['showQuick'] != false && json['showQuick'] != 0,
         playMode: json['playMode']?.toString() ?? 'REAL',
+        gameBound: json['gameBound'] == true || json['gameBound'] == 1,
+        hallUrl: json['hallUrl']?.toString(),
+        hallCookie: json['hallCookie']?.toString(),
+        hallCookieDomain: json['hallCookieDomain']?.toString(),
       );
 
   /// 大厅顶栏用房间名，没有房间名时才用房主昵称。

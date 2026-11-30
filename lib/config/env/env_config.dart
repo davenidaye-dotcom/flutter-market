@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 /// App environment — switch via --dart-define=APP_ENV=dev|test|pro
 enum AppEnvironment {
   dev('dev', '瑞丰Dev'),
@@ -122,4 +124,69 @@ class EnvConfig {
 
   /// 与 pubspec 的构建号一致。更新判断不用它。
   static const int appVersionCode = 2;
+
+  static const _gameWebUrl = String.fromEnvironment('GAME_WEB_URL', defaultValue: '');
+  static const _gameApiUrl = String.fromEnvironment('GAME_API_URL', defaultValue: '');
+  static String? _gameWebUrlOverride;
+  static String? _gameHallCookie;
+  static String? _gameHallCookieDomain;
+
+  static const gameHallCookieName = 'vga';
+  static String get gameHallCookie => _gameHallCookie?.trim() ?? '';
+  static String get gameHallCookieDomain => _gameHallCookieDomain?.trim() ?? '';
+
+  /// Cocos / 游戏 H5 地址。正式包由服务端 hallUrl 下发，不要 dart-define 写死源站。
+  static String get gameWebUrl {
+    final fromServer = _gameWebUrlOverride?.trim().replaceAll(RegExp(r'/+$'), '') ?? '';
+    if (fromServer.isNotEmpty) return fromServer;
+    return _gameWebUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  }
+
+  static void applyGameHallUrl(String? raw) {
+    final v = raw?.trim().replaceAll(RegExp(r'/+$'), '') ?? '';
+    if (v.isEmpty) return;
+    final uri = Uri.tryParse(v);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return;
+    // WebView 走 https 大厅，接口仍是本机 http；避免 ATS / 明文策略拦公网 http。
+    _gameWebUrlOverride = uri.scheme == 'http'
+        ? uri.replace(scheme: 'https').toString().replaceAll(RegExp(r'/+$'), '')
+        : v;
+  }
+
+  static void applyGameHallAccess({
+    String? url,
+    String? cookie,
+    String? cookieDomain,
+  }) {
+    applyGameHallUrl(url);
+    final c = cookie?.trim() ?? '';
+    var d = cookieDomain?.trim() ?? '';
+    if (d.startsWith('.')) d = d.substring(1);
+    if (c.isEmpty || d.isEmpty) {
+      debugPrint('[vg-hall] grant skip ${hallAccessTrace()} rawUrl=$url rawDomain=$cookieDomain cookieLen=${c.length}');
+      return;
+    }
+    _gameHallCookie = c;
+    _gameHallCookieDomain = d;
+    debugPrint('[vg-hall] grant ${hallAccessTrace()}');
+  }
+
+  /// 只打长度和过期时间，不打 HMAC。
+  static String hallAccessTrace() {
+    final c = gameHallCookie;
+    final i = c.indexOf('.');
+    final exp = i > 0 ? c.substring(0, i) : '';
+    final builtin = _gameWebUrl.trim();
+    final host = Uri.tryParse(gameWebUrl)?.host ?? '';
+    return 'env=${environment.key} url=$gameWebUrl host=$host '
+        'override=${_gameWebUrlOverride ?? ''} builtin=${builtin.isEmpty ? 'EMPTY' : builtin} '
+        'cookieLen=${c.length} exp=$exp domain=$gameHallCookieDomain';
+  }
+
+  /// 游戏机 HTTP。WebView 注入为 __RF_API__。正式包走盾本机口，不用这个。
+  static String get gameApiUrl {
+    final v = _gameApiUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (v.isNotEmpty) return v;
+    return isDebug ? 'http://127.0.0.1:8081' : '';
+  }
 }

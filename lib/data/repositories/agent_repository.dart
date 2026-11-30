@@ -325,6 +325,33 @@ class AgentRepository {
     await _client.put('/agent/accounts/$accountId/share', data: {'rows': rows});
   }
 
+  Future<List<Map<String, dynamic>>> getChildGameShare(int accountId) async {
+    final data = await _client.get('/agent/accounts/$accountId/game-share');
+    if (data is List) {
+      return data.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    }
+    return const [];
+  }
+
+  Future<void> saveChildGameShare(int accountId, List<Map<String, dynamic>> rows) async {
+    await _client.put('/agent/accounts/$accountId/game-share', data: {'rows': rows});
+  }
+
+  Future<Map<String, dynamic>> gameReports({
+    required String startDate,
+    required String endDate,
+    String? kind,
+    int? parentAccountId,
+  }) async {
+    final data = await _client.get('/agent/game/reports', query: {
+      'startDate': startDate,
+      'endDate': endDate,
+      if (kind != null && kind.isNotEmpty) 'kind': kind,
+      if (parentAccountId != null) 'parentAccountId': parentAccountId,
+    });
+    return _asMap(data);
+  }
+
   Future<List<Map<String, dynamic>>> getChildOdds(int accountId, {String? gameType}) async {
     final data = await _client.get('/agent/accounts/$accountId/odds', query: {
       if (gameType != null && gameType.isNotEmpty) 'gameType': gameType,
