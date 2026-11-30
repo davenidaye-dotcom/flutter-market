@@ -3,6 +3,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart'
+    show ScrollCacheExtent, ScrollDirection;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
@@ -31,7 +33,9 @@ import '../../wallet/pages/bet_records_page.dart';
 import '../../wallet/pages/points_change_page.dart';
 import '../../wallet/pages/welfare_report_page.dart';
 import '../services/bet_executor.dart';
+import '../services/chat_diag.dart';
 import '../services/chat_push_cache.dart';
+import '../services/chat_timeline_sorter.dart';
 import '../providers/lottery_live_provider.dart';
 import '../utils/chat_timeline.dart';
 import '../utils/draw_history_rows.dart';
@@ -137,6 +141,11 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
   final List<ChatMessageModel> _pendingPushes = [];
   bool _frameFlushQueued = false;
   bool _fullSyncRequested = false;
+  int _timelineSortGen = 0;
+  bool _timelineSortBusy = false;
+  bool _timelineSortAgain = false;
+  bool _timelineSortForceScroll = false;
+  bool _timelineSortSkipMerge = false;
   /// 自上次整表同步后 O(1) 追加的条数；到一定量且钉在底部时整表重算以回收被淘汰的旧消息。
   int _appendedSinceSync = 0;
   static const _appendTrimThreshold = 64;
@@ -158,6 +167,19 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
   String _accountId = '';
   String? _lastTimelineSig;
   bool _bottomJumpWait = false;
+  bool _olderIdleWait = false;
+  int _olderEmptyStreak = 0;
+  /// 这次手势已经顶到头，或列表短到滑不上去。松手弹回底部也要补历史。
+  bool _pulledOlder = false;
+  List<ChatMessageModel>? _publishAfterScroll;
+  bool _publishAfterScrollForce = false;
+  bool _publishScrollWait = false;
+  /// 只有手指把列表滑离底部之后，才允许往上补历史。键盘撑高列表不算。
+  bool _historyScrollArmed = false;
+  /// 这一下朝旧消息滑已经记过，松手后再滑才再记，避免一次手势连拉多页。
+  bool _historyPullLatched = false;
+  /// 藏在大厅后面时先记下整表刷新，露出来再做一次，避免四个聊天页同时重建。
+  bool _resyncWhenShown = false;
   /// reverse 列表下标：stable key → itemBuilder 下标，插入新消息时复用已有格子。
   final _childIndexByKey = <String, int>{};
 
@@ -173,11 +195,76 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     if (pinned && !wasPinned && _appendedSinceSync >= _appendTrimThreshold) {
       _applyTimelineFromCache();
     }
-    // reverse 列表：滚到最大偏移 = 顶部，加载上一页历史
     final pos = _scrollCtrl.position;
-    if (pos.maxScrollExtent - pos.pixels < 160) {
-      unawaited(_loadOlderPage());
+    // reverse 列表：pixels 增大（ScrollDirection.forward）才是往更早的消息。
+    // reverse 方向是滑回最新。短列表拉不动也会回弹到底部，这一下仍要记上。
+    if (pos.userScrollDirection == ScrollDirection.idle) {
+      _historyPullLatched = false;
+    } else if (pos.userScrollDirection == ScrollDirection.forward &&
+        !_historyPullLatched) {
+      final short = pos.maxScrollExtent < 200 ||
+          pos.maxScrollExtent + 8 < pos.viewportDimension;
+      final nearTop = pos.maxScrollExtent - pos.pixels < 160;
+      if (!pinned || short) _historyScrollArmed = true;
+      if (_historyScrollArmed && (nearTop || short)) {
+        _pulledOlder = true;
+        _historyPullLatched = true;
+      }
     }
+    _requestOlderPage(fromPull: _pulledOlder);
+  }
+
+  bool _onChatScrollNotification(ScrollNotification n) {
+    if (n.depth != 0) return false;
+    final m = n.metrics;
+    final atOlderEnd = m.pixels >= m.maxScrollExtent - 160 ||
+        m.maxScrollExtent < 200;
+    if (n is OverscrollNotification && m.pixels >= m.maxScrollExtent - 1) {
+      _historyScrollArmed = true;
+      _pulledOlder = true;
+    }
+    if (n is ScrollEndNotification && atOlderEnd) {
+      _historyScrollArmed = true;
+      _pulledOlder = true;
+      _requestOlderPage(fromPull: true);
+    }
+    return false;
+  }
+
+  /// 停在底部或还在滑时不拉历史。手指朝旧消息拉过之后，回弹到底部仍算这一次。
+  void _requestOlderPage({bool fromPull = false}) {
+    if (_disposed || !mounted || !_historyScrollArmed) return;
+    if (_pinnedToBottom && !fromPull) return;
+    if (!_scrollCtrl.hasClients) return;
+    final pos = _scrollCtrl.position;
+    final short = pos.maxScrollExtent < 200;
+    if (!short && pos.maxScrollExtent - pos.pixels >= 160) return;
+    if (pos.isScrollingNotifier.value) {
+      if (!_olderIdleWait) {
+        _olderIdleWait = true;
+        pos.isScrollingNotifier.addListener(_onScrollIdleForOlder);
+      }
+      return;
+    }
+    _releaseOlderIdle();
+    unawaited(_loadOlderPage());
+  }
+
+  void _releaseOlderIdle() {
+    if (_olderIdleWait && _scrollCtrl.hasClients) {
+      _scrollCtrl.position.isScrollingNotifier.removeListener(_onScrollIdleForOlder);
+    }
+    _olderIdleWait = false;
+  }
+
+  void _onScrollIdleForOlder() {
+    if (_disposed || !mounted || !_scrollCtrl.hasClients) {
+      _olderIdleWait = false;
+      return;
+    }
+    if (_scrollCtrl.position.isScrollingNotifier.value) return;
+    _releaseOlderIdle();
+    _requestOlderPage(fromPull: _pulledOlder);
   }
 
   /// 顶部加载上一页（≤500 条总量）。列表 reverse 且锚在底部，older 加到高 index 一端，
@@ -186,24 +273,60 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     if (_loadingOlder || _disposed || !mounted) return;
     final live = ref.read(roomLotteryLiveProvider(widget.roomId).notifier);
     final gameId = _gameId;
-    if (!live.chatHistoryHasMore(gameId)) return;
+    if (!live.chatHistoryHasMore(gameId)) {
+      ChatDiag.event('older-stop', {'game': gameId, 'reason': 'no-more'});
+      return;
+    }
     _loadingOlder = true;
+    _pulledOlder = false;
+    final started = DateTime.now();
     try {
       final added = await live.loadOlderChatMessages(gameId);
+      ChatDiag.event('older', {
+        'game': gameId,
+        'added': added,
+        'ms': DateTime.now().difference(started).inMilliseconds,
+        'pinned': _pinnedToBottom,
+        'armed': _historyScrollArmed,
+      });
       if (_disposed || !mounted || gameId != _gameId) return;
+      final more = live.chatHistoryHasMore(gameId);
       if (added > 0) {
+        _olderEmptyStreak = 0;
         _lastTimelineSig = null;
         _syncMessagesFromCache();
-        // 一页没把视口填满（或仍贴着顶）时继续补，直到 500 条 / 没有更多
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (_disposed || !mounted || !_scrollCtrl.hasClients) return;
-          final pos = _scrollCtrl.position;
-          if (pos.maxScrollExtent - pos.pixels < 160) unawaited(_loadOlderPage());
-        });
+      } else {
+        _olderEmptyStreak++;
       }
+      if (!more || _olderEmptyStreak >= 2) return;
+      // 仍贴在顶部且已经停住才再补一页。滑动中或列表短就别连环加载。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_disposed || !mounted || !_scrollCtrl.hasClients) return;
+        if (!_historyScrollArmed || _pinnedToBottom) return;
+        final pos = _scrollCtrl.position;
+        if (pos.isScrollingNotifier.value) return;
+        final nearTop = pos.maxScrollExtent - pos.pixels < 160;
+        if (nearTop) unawaited(_loadOlderPage());
+      });
     } finally {
       _loadingOlder = false;
     }
+  }
+
+  /// 首页撑不满一屏时后台补一页，不要等用户滑动再加载。
+  Future<void> _fillShortChatIfNeeded() async {
+    if (_disposed || !mounted || _historyScrollArmed || !_pinnedToBottom) {
+      return;
+    }
+    if (_loadingOlder || _messagesNotifier.value.length >= 16) return;
+    final live = ref.read(roomLotteryLiveProvider(widget.roomId).notifier);
+    final gameId = _gameId;
+    if (!live.chatHistoryHasMore(gameId)) return;
+    final added = await live.loadOlderChatMessages(gameId);
+    if (_disposed || !mounted || gameId != _gameId || added <= 0) return;
+    if (_historyScrollArmed && !_pinnedToBottom) return;
+    _lastTimelineSig = null;
+    _syncMessagesFromCache(forceScroll: _pinnedToBottom);
   }
 
   /// 已在底部不跳。手指还在滑或惯性未停时不 jump，避免和滚动抢位置。
@@ -345,9 +468,11 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     var needFull = _fullSyncRequested;
     _fullSyncRequested = false;
     var appended = 0;
+    var inserted = false;
     if (!needFull && pushes.isNotEmpty) {
       final items = _messagesNotifier.value;
       for (final m in pushes) {
+        if (_sealLineHiddenNow(m)) continue;
         if (_messageIds.contains(m.id)) {
           // 已在列表：内容没变就忽略，变了（核对卡补名次等）整表重算
           final idx = _childIndexByKey[stableChatItemKey(m)];
@@ -357,14 +482,23 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
           }
           continue;
         }
-        if (!appendsAtTimelineTail(items, m)) {
+        if (appendsAtTimelineTail(items, m)) {
+          items.add(m);
+          _messageIds.add(m.id);
+          _childIndexByKey[stableChatItemKey(m)] = items.length - 1;
+          appended++;
+          continue;
+        }
+        // 封盘、开奖、核对卡就插在队尾附近，打开键盘时不再整表重排。
+        final index = timelineNearTailIndex(items, m);
+        if (index == null) {
           needFull = true;
           break;
         }
-        items.add(m);
+        items.insert(index, m);
         _messageIds.add(m.id);
-        _childIndexByKey[stableChatItemKey(m)] = items.length - 1;
-        appended++;
+        _rebuildChildIndex(items);
+        inserted = true;
       }
       _appendedSinceSync += appended;
     }
@@ -373,7 +507,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
       _syncMessagesFromCache();
       return;
     }
-    if (appended == 0) return;
+    if (appended == 0 && !inserted) return;
     if (_pinnedToBottom && _appendedSinceSync >= _appendTrimThreshold) {
       // 回收缓存已淘汰的旧消息（离屏顶部，不影响当前位置）
       _lastTimelineSig = null;
@@ -381,7 +515,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
       return;
     }
     _messagesNotifier.changed();
-    if (_pinnedToBottom) _scrollToBottom();
+    if (_pinnedToBottom && appended > 0) _scrollToBottom();
   }
 
   void _syncMessagesFromCache({
@@ -389,26 +523,300 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     bool skipLiveMerge = false,
   }) {
     if (_disposed || !mounted) return;
-    final timeline = ref
-        .read(roomLotteryLiveProvider(widget.roomId).notifier)
-        .timelineForGame(_gameId);
+    if (_timelineSortBusy) {
+      _timelineSortAgain = true;
+      _timelineSortSkipMerge = skipLiveMerge;
+      if (forceScroll) _timelineSortForceScroll = true;
+      ChatDiag.event('sync-queued', {'game': _gameId, 'force': forceScroll});
+      return;
+    }
+    final peeked =
+        ChatPushCache.instance.peekTimeline(widget.roomId, _gameId);
+    final raw = peeked ??
+        ChatPushCache.instance.messagesForGameTimeline(widget.roomId, _gameId);
     // 切彩种时禁止把上一彩种 live 封盘 merge 进来
-    final merged =
-        skipLiveMerge ? timeline : _mergeLiveSeals(timeline);
-    final sig = _timelineSig(merged);
+    final extras =
+        skipLiveMerge ? const <ChatMessageModel>[] : _liveSealExtras(raw);
+    if (peeked != null && extras.isEmpty) {
+      _publishTimeline(peeked, forceScroll: forceScroll);
+      return;
+    }
+    final input = extras.isEmpty ? raw : <ChatMessageModel>[...raw, ...extras];
+    if (input.length > ChatTimelineSorter.syncLimit &&
+        _messagesNotifier.value.isEmpty) {
+      final start = input.length - ChatTimelineSorter.syncLimit;
+      _applyPublish(
+        buildChatTimeline(
+          input.sublist(start),
+          gameId: _gameId,
+          syntheticSeals: true,
+        ),
+        forceScroll: forceScroll,
+      );
+    }
+    if (input.length <= ChatTimelineSorter.syncLimit) {
+      _publishTimeline(
+        buildChatTimeline(input, gameId: _gameId, syntheticSeals: true),
+        forceScroll: forceScroll,
+      );
+      return;
+    }
+    final gen = ++_timelineSortGen;
+    final gameId = _gameId;
+    final structure =
+        ChatPushCache.instance.structureVersion(widget.roomId, gameId);
+    final appendedAtStart = _appendedSinceSync;
+    _timelineSortBusy = true;
+    _timelineSortAgain = false;
+    _timelineSortSkipMerge = skipLiveMerge;
+    _timelineSortForceScroll = forceScroll;
+    unawaited(_finishTimelineSort(
+      gen: gen,
+      gameId: gameId,
+      structure: structure,
+      appendedAtStart: appendedAtStart,
+      input: input,
+      forceScroll: forceScroll,
+    ));
+  }
+
+  Future<void> _finishTimelineSort({
+    required int gen,
+    required String gameId,
+    required int structure,
+    required int appendedAtStart,
+    required List<ChatMessageModel> input,
+    required bool forceScroll,
+  }) async {
+    List<ChatMessageModel> sorted;
+    final started = DateTime.now();
+    try {
+      sorted = await ChatTimelineSorter.sort(input, gameId: gameId);
+    } catch (_) {
+      if (_disposed || !mounted || gen != _timelineSortGen || gameId != _gameId) {
+        return;
+      }
+      sorted = buildChatTimeline(input, gameId: gameId, syntheticSeals: true);
+    }
+    if (_disposed || !mounted || gen != _timelineSortGen || gameId != _gameId) {
+      return;
+    }
+    final structureNow =
+        ChatPushCache.instance.structureVersion(widget.roomId, gameId);
+    ChatDiag.event('sort', {
+      'game': gameId,
+      'n': input.length,
+      'out': sorted.length,
+      'ms': DateTime.now().difference(started).inMilliseconds,
+      'stale': structureNow != structure || _timelineSortAgain,
+    });
+    final stale = structureNow != structure || _timelineSortAgain;
+    final scroll = _timelineSortForceScroll || forceScroll;
+    final skip = _timelineSortSkipMerge;
+    _timelineSortBusy = false;
+    _timelineSortAgain = false;
+    _timelineSortForceScroll = false;
+    if (stale) {
+      _syncMessagesFromCache(forceScroll: scroll, skipLiveMerge: skip);
+      return;
+    }
+    final list = List<ChatMessageModel>.of(sorted);
+    if (_appendedSinceSync != appendedAtStart) {
+      final seen = <String>{for (final m in list) m.id};
+      for (final m in _messagesNotifier.value) {
+        if (seen.contains(m.id)) continue;
+        if (list.isNotEmpty && !appendsAtTimelineTail(list, m)) continue;
+        list.add(m);
+        seen.add(m.id);
+      }
+    }
+    _publishTimeline(list, forceScroll: forceScroll);
+  }
+
+  void _publishTimeline(
+    List<ChatMessageModel> merged, {
+    required bool forceScroll,
+  }) {
+    if (_disposed || !mounted) return;
+    final scrolling = _scrollCtrl.hasClients &&
+        _scrollCtrl.position.isScrollingNotifier.value &&
+        _messagesNotifier.value.isNotEmpty;
+    if (scrolling) {
+      _publishAfterScroll = merged;
+      if (forceScroll) _publishAfterScrollForce = true;
+      ChatDiag.event('publish-hold', {
+        'game': _gameId,
+        'n': merged.length,
+        'force': forceScroll,
+      });
+      if (!_publishScrollWait) {
+        _publishScrollWait = true;
+        _scrollCtrl.position.isScrollingNotifier
+            .addListener(_onScrollIdleForPublish);
+      }
+      return;
+    }
+    _applyPublish(merged, forceScroll: forceScroll);
+  }
+
+  void _onScrollIdleForPublish() {
+    if (_disposed || !mounted) {
+      _publishScrollWait = false;
+      return;
+    }
+    if (_scrollCtrl.hasClients &&
+        _scrollCtrl.position.isScrollingNotifier.value) {
+      return;
+    }
+    if (_scrollCtrl.hasClients) {
+      _scrollCtrl.position.isScrollingNotifier
+          .removeListener(_onScrollIdleForPublish);
+    }
+    _publishScrollWait = false;
+    final pending = _publishAfterScroll;
+    _publishAfterScroll = null;
+    final force = _publishAfterScrollForce;
+    _publishAfterScrollForce = false;
+    if (pending == null) return;
+    _applyPublish(pending, forceScroll: force);
+  }
+
+  void _applyPublish(
+    List<ChatMessageModel> merged, {
+    required bool forceScroll,
+  }) {
+    if (_disposed || !mounted) return;
+    final kept = _withBufferedCeremony(merged);
+    final sig = _timelineSig(kept);
     if (sig == _lastTimelineSig) return;
     final prevTailId = _messagesNotifier.value.isNotEmpty
         ? _messagesNotifier.value.last.id
         : null;
     _lastTimelineSig = sig;
-    _setMessages(merged);
-    final newTailId = merged.isNotEmpty ? merged.last.id : null;
+    ChatPushCache.instance.rememberTimeline(widget.roomId, _gameId, kept);
+    final shown = _hideSealLineStillBetting(kept);
+    ChatDiag.event('publish', {
+      'game': _gameId,
+      'n': kept.length,
+      'shown': shown.length,
+      'force': forceScroll,
+      'pinned': _pinnedToBottom,
+      'tail': _tailBrief(shown),
+    });
+    _setMessages(shown);
+    final newTailId = shown.isNotEmpty ? shown.last.id : null;
     if (_pinnedToBottom && (forceScroll || newTailId != prevTailId)) {
       _scrollToBottom();
     }
   }
 
-  List<ChatMessageModel> _mergeLiveSeals(List<ChatMessageModel> timeline) {
+  /// 缓冲区里已有、这次快照漏掉的封盘预警和封盘线，按原相位插回去再记住。
+  /// 否则下一次相同 key 的推送不会再进时间线，封盘线就一直缺。
+  List<ChatMessageModel> _withBufferedCeremony(List<ChatMessageModel> merged) {
+    final buffer =
+        ChatPushCache.instance.bufferedForGame(widget.roomId, _gameId);
+    if (buffer.isEmpty) return merged;
+    final current = issueCompareKey(
+      ref.read(roomLotteryLiveProvider(widget.roomId)).gameById(_gameId)?.currentIssue ??
+          '',
+    );
+    final seen = <String>{for (final message in merged) message.id};
+    var list = merged;
+    for (final message in buffer) {
+      if (message.type != ChatMessageType.system) continue;
+      final content = message.content;
+      final line = content.contains('封盘线') || content.contains('停止战斗');
+      final warn = !line && content.contains('封盘');
+      if (!line && !warn) continue;
+      if (!_ceremonyIssueNear(current, issueCompareKey(message.issueNo ?? ''))) {
+        continue;
+      }
+      if (!seen.add(message.id)) continue;
+      if (identical(list, merged)) list = List<ChatMessageModel>.of(merged);
+      final near = timelineNearTailIndex(list, message);
+      var index = near ?? list.length;
+      if (near == null) {
+        while (index > 0 &&
+            compareTimelineOrder(message, list[index - 1]) < 0) {
+          index--;
+        }
+      }
+      list.insert(index, message);
+    }
+    return list;
+  }
+
+  /// 只补当前期、上一期、刚滚到的下一期，不把更早的封盘塞回 500 条窗口。
+  bool _ceremonyIssueNear(int current, int issue) {
+    if (current <= 0 || issue <= 0) return false;
+    var diff = (issue - current) % 10000;
+    if (diff < 0) diff += 10000;
+    return diff == 0 || diff == 1 || diff == 9999;
+  }
+
+  /// 倒计时还在走时，这一期的封盘线先不画。注单仍留在预警前面。
+  bool _sealLineHiddenNow(ChatMessageModel message) {
+    if (message.type != ChatMessageType.system) return false;
+    if (!message.content.contains('封盘线') &&
+        !message.content.contains('停止战斗')) {
+      return false;
+    }
+    final issue = extractIssue(message);
+    if (issue == null || issue.isEmpty) return false;
+    final game =
+        ref.read(roomLotteryLiveProvider(widget.roomId)).gameById(_gameId);
+    if (game == null || game.currentIssue.trim().isEmpty) return false;
+    final cmp = compareIssueNo(issue, game.currentIssue);
+    if (cmp > 0) return true;
+    if (cmp < 0) return false;
+    return LotteryPeriodHelper.phaseOf(game) == LotteryDisplayPhase.betting &&
+        LotteryPeriodHelper.bettingCountdownSeconds(game) > 0;
+  }
+
+  List<ChatMessageModel> _hideSealLineStillBetting(List<ChatMessageModel> list) {
+    if (list.isEmpty) return list;
+    var hidden = false;
+    final kept = <ChatMessageModel>[];
+    for (final message in list) {
+      if (_sealLineHiddenNow(message)) {
+        hidden = true;
+        continue;
+      }
+      kept.add(message);
+    }
+    if (hidden) {
+      ChatDiag.event('seal-hide', {
+        'game': _gameId,
+        'n': list.length - kept.length,
+        'issue': ref
+                .read(roomLotteryLiveProvider(widget.roomId))
+                .gameById(_gameId)
+                ?.currentIssue ??
+            '',
+      });
+    }
+    return hidden ? kept : list;
+  }
+
+  String _tailBrief(List<ChatMessageModel> list) {
+    if (list.isEmpty) return '-';
+    final start = list.length > 6 ? list.length - 6 : 0;
+    final parts = <String>[];
+    for (final message in list.skip(start)) {
+      final issue = extractIssue(message) ?? '';
+      final short = issue.length > 4 ? issue.substring(issue.length - 4) : issue;
+      final kind = message.content.contains('封盘线') ||
+              message.content.contains('停止战斗')
+          ? 'line'
+          : message.content.contains('距离封盘')
+              ? 'warn'
+              : message.type.name;
+      parts.add('$kind:$short');
+    }
+    return parts.join('>');
+  }
+
+  List<ChatMessageModel> _liveSealExtras(List<ChatMessageModel> timeline) {
     var maxDrawKey = 0;
     final sealedInTimeline = <int>{};
     final warnInTimeline = <int>{};
@@ -447,14 +855,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
         warnInTimeline.add(key);
       }
     }
-    if (extras.isEmpty) return timeline;
-    // 必须重排，禁止把封盘 append 到开奖/中奖核对后面
-    return buildChatTimeline(
-      [...timeline, ...extras],
-      gameId: _gameId,
-      // 历史开奖缺封盘推送时补预警/封盘线，保证时间线完整。
-      syntheticSeals: true,
-    );
+    return extras;
   }
 
   /// 写入缓存后统一走时间线，避免只 append 导致期序乱。
@@ -1062,6 +1463,8 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     _betCtrl.addListener(_scheduleBetDraftSave);
     _gameId = widget.gameId;
     _gameIdNotifier.value = widget.gameId;
+    ChatDiag.startFrames();
+    ChatDiag.event('chat-open', {'game': _gameId, 'room': widget.roomId});
     // 竞品路径：首帧绝不转圈；内存有货立刻画。
     _messagesLoadingNotifier.value = false;
     _hydrateMessagesFromCacheIfReady();
@@ -1071,7 +1474,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     Future.microtask(() async {
       if (_disposed || subGen != _chatSubGen) return;
       final live = ref.read(roomLotteryLiveProvider(widget.roomId).notifier);
-      // 磁盘缓冲先上屏，不等人房间全彩种 15 期预载。
+      // 磁盘缓冲先上屏，不等人房间全彩种预载。
       await live.ensureChatBufferLoaded();
       if (_disposed || subGen != _chatSubGen) return;
       _messagesLoadingNotifier.value = false;
@@ -1091,7 +1494,13 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
       _chatResyncSub?.cancel();
       _chatResyncSub = live.chatResyncs.listen((gameId) {
         if (_disposed || !mounted) return;
-        if (gameId == '*' || gameId == _gameId) _applyTimelineFromCache();
+        if (gameId == '*' || gameId == _gameId) {
+          if (!_overlayWasVisible) {
+            _resyncWhenShown = true;
+            return;
+          }
+          _applyTimelineFromCache();
+        }
       });
       if (_disposed || subGen != _chatSubGen) {
         _chatPushSub?.cancel();
@@ -1115,6 +1524,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     _syncDockLayout();
     final visible = ChatOverlayVisibility.maybeOf(context)?.visible ?? true;
     _syncBackLayer(visible);
+    final becameVisible = visible && !_overlayWasVisible;
     if (_overlayWasVisible && !visible) {
       if (_panel != _BottomPanel.none) {
         _setPanel(_BottomPanel.none);
@@ -1124,6 +1534,11 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
       _fabSelectedNotifier.value = null;
     }
     _overlayWasVisible = visible;
+    if (becameVisible && _resyncWhenShown) {
+      _resyncWhenShown = false;
+      _lastTimelineSig = null;
+      _syncMessagesFromCache(forceScroll: _pinnedToBottom);
+    }
   }
 
   @override
@@ -1199,6 +1614,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     await live.replaceChatAfterBackground(gameId);
     if (_disposed || !mounted || gameId != _gameId) return;
     _pinnedToBottom = true;
+    _historyScrollArmed = false;
     _lastTimelineSig = null;
     _syncMessagesFromCache(forceScroll: true);
     _scheduleHistoryRowsRefresh();
@@ -1206,10 +1622,12 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
 
   @override
   void dispose() {
+    ChatDiag.event('chat-close', {'game': _gameId});
     WidgetsBinding.instance.removeObserver(this);
     unregisterAppBackLayer(_backLayer);
     _disposed = true;
     _chatSubGen++;
+    _timelineSortGen++;
     _chatPushSub?.cancel();
     _chatPushSub = null;
     _chatResyncSub?.cancel();
@@ -1230,6 +1648,11 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     _gameIdNotifier.dispose();
     if (_bottomJumpWait && _scrollCtrl.hasClients) {
       _scrollCtrl.position.isScrollingNotifier.removeListener(_onScrollIdleForBottom);
+    }
+    _releaseOlderIdle();
+    if (_publishScrollWait && _scrollCtrl.hasClients) {
+      _scrollCtrl.position.isScrollingNotifier
+          .removeListener(_onScrollIdleForPublish);
     }
     _scrollCtrl.removeListener(_onScrollChanged);
     _scrollCtrl.dispose();
@@ -1258,6 +1681,20 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
   /// 切彩种：不转圈。有缓冲立刻换时间线；无缓冲暂留旧列表，后台静默拉完再替换。
   void _switchToGame(String gameId) {
     if (gameId == _gameId) return;
+    ChatDiag.event('switch', {'from': _gameId, 'to': gameId});
+    // 先回到底部并解除翻页，避免上一个游戏停在顶部时把新游戏当成要拉历史。
+    _historyScrollArmed = false;
+    _historyPullLatched = false;
+    _pinnedToBottom = true;
+    _pulledOlder = false;
+    _olderEmptyStreak = 0;
+    _releaseOlderIdle();
+    if (_scrollCtrl.hasClients) {
+      _scrollCtrl.jumpTo(0);
+    }
+    _timelineSortGen++;
+    _timelineSortBusy = false;
+    _timelineSortAgain = false;
     _gameId = gameId;
     _gameIdNotifier.value = gameId;
     _lastTimelineSig = null;
@@ -1354,10 +1791,11 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
 
       if (!mounted || gen != _msgLoadGen) return;
       _lastTimelineSig = null;
-      _syncMessagesFromCache(forceScroll: true);
+      _syncMessagesFromCache(forceScroll: _pinnedToBottom);
       _scheduleHistoryRowsRefresh();
+      unawaited(_fillShortChatIfNeeded());
 
-      if (!silent) {
+      if (!silent && _pinnedToBottom) {
         unawaited(_restoreBetDraft());
         unawaited(_restoreBetSlipsFromServer());
         _setPanel(_BottomPanel.none);
@@ -1366,8 +1804,11 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
         _fabSelectedNotifier.value = null;
         _marketReadyNotifier.value = false;
         _syncDockLayout();
-        _pinnedToBottom = true;
+        _historyScrollArmed = false;
         _scrollToBottom();
+      } else if (!silent) {
+        unawaited(_restoreBetDraft());
+        unawaited(_restoreBetSlipsFromServer());
       }
     } catch (e) {
       if (!mounted || gen != _msgLoadGen) return;
@@ -1413,6 +1854,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     } else if (BetKeypadPanel.isPlayMutexBlocked(value, text)) {
       return;
     }
+    if (text == ' ') return;
     final gyhSideRepeat = !canada &&
         BetKeypadPanel.gyhSides.contains(text) &&
         BetKeypadPanel.inGyhSideField(value);
@@ -1462,16 +1904,13 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
             .read(roomLotteryLiveProvider(widget.roomId).notifier)
             .displayGameFor(_gameId);
         if (game == null || !LotteryPeriodHelper.canBetNow(game)) {
-          // 封盘 / 开奖中键盘仍可点。梭哈只写入草稿；重复和取消不发出、不撤单。
+          // 封盘 / 开奖中键盘仍可写。梭哈只写入草稿；重复不发单；取消不撤单。
           if (action == '梭哈') {
             _insertText('梭哈');
             return;
           }
           if (action == '重复') {
-            final phase = game == null ? null : LotteryPeriodHelper.phaseOf(game);
-            AppToast.info(
-              phase == LotteryDisplayPhase.drawing ? '开奖中，暂不能投注' : '封盘中，暂不能投注',
-            );
+            AppToast.info('当前状态不允许注单');
             return;
           }
           AppToast.info('已封盘，不能取消');
@@ -1640,10 +2079,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
       return;
     }
     if (!LotteryPeriodHelper.canBetNow(game)) {
-      final phase = LotteryPeriodHelper.phaseOf(game);
-      AppToast.info(
-        phase == LotteryDisplayPhase.drawing ? '开奖中，暂不能投注' : '封盘中，暂不能投注',
-      );
+      AppToast.info('当前状态不允许注单');
       return;
     }
     final command = _betCtrl.text.trim();
@@ -1925,7 +2361,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     if (liveHead == null) {
       return rows.take(HistoryDrawPanel.maxCachedRows).toList(growable: false);
     }
-    // 历史面板要能上拉翻页：只做表头顶条合并，不能用断档截断 / pageSize=20 上限
+    // 历史面板要能上拉翻页：只做表头顶条合并，不能用断档截断 / 首页 pageSize 上限
     final out = <HistoryDrawRow>[liveHead];
     for (final row in rows) {
       if (sameIssueNo(row.issue, liveHead.issue)) continue;
@@ -1978,16 +2414,7 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
     // 根 build 不 setState：倒计时/键盘/面板各自 ValueNotifier + Consumer select
     final canPlaceBet =
         ref.watch(authSessionProvider.select((s) => s.canPlaceBet));
-    // 只在投注阶段可输入。select 在相位翻转时重建，不会每秒重绘整页。
-    final betPhase = ref.watch(
-      roomLotteryLiveProvider(widget.roomId).select((s) {
-        final g = s.gameById(_gameId);
-        if (g == null) return 'none';
-        return LotteryPeriodHelper.phaseOf(g).name;
-      }),
-    );
-    final canBet = canPlaceBet && betPhase == LotteryDisplayPhase.betting.name;
-    // 封盘、开奖中只锁输入条。下方注单键盘保持可点，用来写下一注草稿和上下分。
+    // 玩家封盘 / 开奖中仍可写草稿。真正下单在 _submitBet / 重复里拦。
     if (!canPlaceBet &&
         (_panel == _BottomPanel.keypad || _panel == _BottomPanel.menu)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1997,11 +2424,6 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
         }
       });
     }
-    final betDisabledHint = switch (betPhase) {
-      'drawing' => '开奖中，暂不能投注',
-      'sealed' || 'closed' => '封盘中，暂不能投注',
-      _ => null,
-    };
     final isTrialAccount = ref.watch(
       roomLotteryLiveProvider(widget.roomId).select((s) => s.isTrialAccount),
     );
@@ -2036,6 +2458,24 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
             .read(roomLotteryLiveProvider(widget.roomId).notifier)
             .scheduleReconcileChatDraws(_gameId);
         _scheduleHistoryRowsRefresh();
+      },
+    );
+    ref.listen<String>(
+      roomLotteryLiveProvider(widget.roomId).select((s) {
+        final g = s.gameById(_gameId);
+        if (g == null) return '';
+        return '${issueCompareKey(g.currentIssue)}|${LotteryPeriodHelper.phaseOf(g).name}';
+      }),
+      (prev, next) {
+        if (_disposed || !mounted || prev == null || prev == next || next.isEmpty) {
+          return;
+        }
+        if (!_overlayWasVisible) {
+          _resyncWhenShown = true;
+          return;
+        }
+        _lastTimelineSig = null;
+        _syncMessagesFromCache();
       },
     );
     // 开奖后 LONG_DRAGON WS：面板打开时即时刷新近50期
@@ -2148,7 +2588,8 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
                                   final list = ListView.builder(
                                     reverse: true,
                                     controller: _scrollCtrl,
-                                    cacheExtent: 720,
+                                    scrollCacheExtent:
+                                        const ScrollCacheExtent.pixels(480),
                                     addAutomaticKeepAlives: false,
                                     addRepaintBoundaries: true,
                                     findChildIndexCallback: _findChildIndex,
@@ -2181,12 +2622,16 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
                                       );
                                     },
                                   );
+                                  final wrapped = NotificationListener<ScrollNotification>(
+                                    onNotification: _onChatScrollNotification,
+                                    child: list,
+                                  );
                                   if (!loading || messages.isEmpty) {
-                                    return list;
+                                    return wrapped;
                                   }
                                   return Stack(
                                     children: [
-                                      list,
+                                      wrapped,
                                       ColoredBox(
                                         color: Colors.white
                                             .withValues(alpha: 0.72),
@@ -2309,17 +2754,14 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
                                 return const SizedBox.shrink();
                               }
                               return _ChatBetDock(
-                                canBet: canBet,
                                 toolsEnabled: canPlaceBet,
                                 canada: GameSeries.isPc28(_gameId),
-                                betDisabledHint: betDisabledHint,
                                 isTrialAccount: isTrialAccount,
                                 submitting: submitting,
                                 panel: panel,
                                 controller: _betCtrl,
                                 repeatAvailable: repeatAvailable,
                                 onTapInput: () {
-                                  // 封盘不能下注，点输入框仍拉起键盘，方便上分 / 下分。
                                   if (!canPlaceBet || !_acceptPanelToggle()) return;
                                   if (_panel == _BottomPanel.keypad) {
                                     _setPanel(_BottomPanel.none);
@@ -2435,13 +2877,67 @@ class _ChatBetPageState extends ConsumerState<ChatBetPage>
   }
 }
 
+/// 玩法锁定没变时不重建整块键盘。数字连点只改输入栏。
+class _StableBetKeypad extends StatefulWidget {
+  const _StableBetKeypad({
+    required this.text,
+    required this.canada,
+    required this.enabled,
+    required this.walletEnabled,
+    required this.disabledActions,
+    required this.onInsert,
+    required this.onBackspace,
+    required this.onClearAll,
+    required this.onAction,
+  });
+
+  final String text;
+  final bool canada;
+  final bool enabled;
+  final bool walletEnabled;
+  final Set<String> disabledActions;
+  final ValueChanged<String> onInsert;
+  final VoidCallback onBackspace;
+  final VoidCallback onClearAll;
+  final ValueChanged<String> onAction;
+
+  @override
+  State<_StableBetKeypad> createState() => _StableBetKeypadState();
+}
+
+class _StableBetKeypadState extends State<_StableBetKeypad> {
+  String? _lock;
+  String? _flags;
+  Widget? _panel;
+
+  @override
+  Widget build(BuildContext context) {
+    final lock = BetKeypadPanel.lockOf(widget.text, canada: widget.canada);
+    final flags =
+        '${widget.canada}|${widget.enabled}|${widget.walletEnabled}|${widget.disabledActions.join(',')}';
+    if (_panel != null && _lock == lock && _flags == flags) return _panel!;
+    _lock = lock;
+    _flags = flags;
+    _panel = BetKeypadPanel(
+      canada: widget.canada,
+      enabled: widget.enabled,
+      walletEnabled: widget.walletEnabled,
+      disabledActions: widget.disabledActions,
+      currentText: widget.text,
+      onInsert: widget.onInsert,
+      onBackspace: widget.onBackspace,
+      onClearAll: widget.onClearAll,
+      onAction: widget.onAction,
+    );
+    return _panel!;
+  }
+}
+
 /// 底部输入 dock：浮在聊天列表上，带阴影，抬高可见区域
 class _ChatBetDock extends StatelessWidget {
   const _ChatBetDock({
-    required this.canBet,
     required this.toolsEnabled,
     this.canada = false,
-    this.betDisabledHint,
     required this.isTrialAccount,
     required this.submitting,
     required this.panel,
@@ -2457,11 +2953,9 @@ class _ChatBetDock extends StatelessWidget {
     required this.onMenuItem,
   });
 
-  final bool canBet;
-  /// 封盘期间仍可上分、下分、打开加号菜单。房主不可下注时为 false。
+  /// 玩家可写草稿、上分下分。房主不可下注时为 false。
   final bool toolsEnabled;
   final bool canada;
-  final String? betDisabledHint;
   final bool isTrialAccount;
   final bool submitting;
   final _BottomPanel panel;
@@ -2483,7 +2977,7 @@ class _ChatBetDock extends StatelessWidget {
     final keypadH = BetKeypadPanel.heightFor(canada: canada);
     final menuH = BetActionMenuPanel.panelHeight(context);
     final maxPanelH = keypadH > menuH ? keypadH : menuH;
-    final showPanel = (canBet || toolsEnabled) &&
+    final showPanel = toolsEnabled &&
         (panel == _BottomPanel.keypad || panel == _BottomPanel.menu);
     final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
     final trialDisabled = isTrialAccount ? _trialDisabled : const <String>{};
@@ -2510,9 +3004,8 @@ class _ChatBetDock extends StatelessWidget {
           children: [
             BetInputBar(
               controller: controller,
-              enabled: canBet,
+              enabled: toolsEnabled,
               menuEnabled: toolsEnabled,
-              disabledHint: betDisabledHint,
               submitting: submitting,
               menuOpen: panel == _BottomPanel.menu,
               keypadOpen: panel == _BottomPanel.keypad,
@@ -2520,7 +3013,7 @@ class _ChatBetDock extends StatelessWidget {
               onToggleMenu: onToggleMenu,
               onSend: onSend,
             ),
-            if (canBet || toolsEnabled)
+            if (toolsEnabled)
               Offstage(
                 offstage: !showPanel,
                 child: ClipRect(
@@ -2534,12 +3027,12 @@ class _ChatBetDock extends StatelessWidget {
                         ValueListenableBuilder<TextEditingValue>(
                           valueListenable: controller,
                           builder: (_, value, __) {
-                            return BetKeypadPanel(
+                            return _StableBetKeypad(
+                              text: value.text,
                               canada: canada,
                               enabled: toolsEnabled,
                               walletEnabled: toolsEnabled,
                               disabledActions: keypadDisabled,
-                              currentText: value.text,
                               onInsert: onInsert,
                               onBackspace: onBackspace,
                               onClearAll: onClearAll,
@@ -2585,10 +3078,10 @@ class _ChatHeader extends ConsumerWidget {
     );
     final isHost = ref.watch(authSessionProvider.select((s) => s.isHostSide));
     // 彩种名先占一整行。剩下的宽度再平分给两列，金额写不下的后半截换行。
-    final pointsLabel = isHost ? '玩家总积分' : '积分';
-    final turnoverLabel = isHost ? '玩家总流水' : '流水';
-    final winLossLabel = isHost ? '玩家总输赢' : '输赢';
-    final rebateLabel = isHost ? '玩家总回水' : '回水';
+    final pointsLabel = isHost ? '总积分' : '积分';
+    final turnoverLabel = isHost ? '总流水' : '流水';
+    final winLossLabel = isHost ? '总输赢' : '输赢';
+    final rebateLabel = isHost ? '总回水' : '回水';
     final baseStyle = DefaultTextStyle.of(context).style;
     final statStyle = baseStyle.merge(TextStyle(
       fontSize: isHost ? 10.sp : 11.sp,

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import '../../../config/theme/app_colors.dart';
+import '../services/chat_diag.dart';
 
 /// 自定义下注键盘 — 固定行高，按键防抖，按下蓝色反馈
 class BetKeypadPanel extends StatefulWidget {
@@ -22,7 +23,7 @@ class BetKeypadPanel extends StatefulWidget {
   final VoidCallback onClearAll;
   final ValueChanged<String> onAction;
   final bool enabled;
-  /// 封盘时投注键置灰，上分 / 下分仍可点。
+  /// 上分 / 下分。试玩号为 false。
   final bool walletEnabled;
   /// 试玩号禁用：上分 / 下分
   final Set<String> disabledActions;
@@ -66,16 +67,21 @@ class BetKeypadPanel extends StatefulWidget {
     ['大', '1', '2', '3', '⌫'],
     ['小', '4', '5', '6', '龙'],
     ['单', '7', '8', '9', '虎'],
-    ['双', '/', '0', '/', '冠亚和'],
+    ['双', '空格', '0', '/', '冠亚和'],
   ];
 
   static const double actionRowHeight = 44;
-  static const double keyRowHeight = 46;
+  static const double keyTileHeight = 40;
+  static const double _gridPad = 8;
+  static const double _gridGap = 6;
 
-  static double get panelHeight => actionRowHeight + keyRowHeight * 4 + 1;
+  static double get _gridHeight =>
+      _gridPad * 2 + keyTileHeight * 4 + _gridGap * 3;
+
+  static double get panelHeight => actionRowHeight + 1 + _gridHeight;
 
   static double heightFor({bool canada = false}) =>
-      actionRowHeight + keyRowHeight * (canada ? 4 : 4) + 1;
+      actionRowHeight + 1 + _gridHeight;
 
   static const pc28Grid = [
     ['大', '1', '2', '3', '⌫'],
@@ -129,8 +135,24 @@ class BetKeypadPanel extends StatefulWidget {
 
   static String pc28LastToken(String text) {
     if (text.isEmpty) return '';
-    final parts = text.split(RegExp(r'\s+'));
-    return parts.isEmpty ? '' : parts.last;
+    // 与 split(空白) 的最后一段相同，只看末尾，不切整段输入。
+    return RegExp(r'([^\s]*)$').firstMatch(text)?.group(1) ?? '';
+  }
+
+  /// 数字连点不改变按键可用状态时，用它跳过整块键盘重建。
+  static String lockOf(String text, {required bool canada}) {
+    if (canada) {
+      return '${activePc28Token(text)}|${pc28LastToken(text)}';
+    }
+    var repeatEnd = '';
+    for (final token in noRepeatTokens) {
+      if (text.endsWith(token)) {
+        repeatEnd = token;
+        break;
+      }
+    }
+    final spaceBlocked = text.isEmpty || text.endsWith(' ');
+    return '${activePlayToken(text)}|${inGyhSideField(text)}|$spaceBlocked|$repeatEnd';
   }
 
   /// 总和贴在大/小/单/双前面或后面。已经写出斜杠，或这截里已经有总和，就不再插入。
@@ -218,6 +240,13 @@ class _BetKeypadPanelState extends State<BetKeypadPanel> {
       widget.onBackspace();
       return;
     }
+    if (key == '空格') {
+      ChatDiag.event('key', {
+        'key': 'space',
+        'len': widget.currentText.length,
+      });
+      return;
+    }
     if (widget.canada) {
       if (BetKeypadPanel.isPc28MutexBlocked(widget.currentText, key)) {
         return;
@@ -265,24 +294,46 @@ class _BetKeypadPanelState extends State<BetKeypadPanel> {
               ),
             ),
             const Divider(height: 1, thickness: 0.5, color: AppColors.divider),
-            for (final row in grid)
-              SizedBox(
-                height: BetKeypadPanel.keyRowHeight,
-                child: Row(
+            ColoredBox(
+              color: const Color(0xFFEEF0F4),
+              child: Padding(
+                padding: const EdgeInsets.all(BetKeypadPanel._gridPad),
+                child: Column(
                   children: [
-                    for (final key in row)
-                      Expanded(
-                        child: _KeyCell(
-                          label: key,
-                          enabled: widget.enabled &&
-                              !_isPlayKeyDisabled(key, activePlay),
-                          onTap: () => _onKey(key),
-                          onLongPress: key == '⌫' ? widget.onClearAll : null,
+                    for (var i = 0; i < grid.length; i++) ...[
+                      if (i > 0)
+                        const SizedBox(height: BetKeypadPanel._gridGap),
+                      SizedBox(
+                        height: BetKeypadPanel.keyTileHeight,
+                        child: Row(
+                          children: [
+                            for (var j = 0; j < grid[i].length; j++) ...[
+                              if (j > 0)
+                                const SizedBox(width: BetKeypadPanel._gridGap),
+                              Expanded(
+                                child: _KeyCell(
+                                  label: grid[i][j],
+                                  enabled: widget.enabled &&
+                                      !_isPlayKeyDisabled(
+                                        grid[i][j],
+                                        activePlay,
+                                      ) &&
+                                      !_isSpaceBlocked(grid[i][j]),
+                                  onTap: () => _onKey(grid[i][j]),
+                                  onLongPress: grid[i][j] == '⌫'
+                                      ? widget.onClearAll
+                                      : null,
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
+                    ],
                   ],
                 ),
               ),
+            ),
           ],
         ),
       ),
@@ -301,6 +352,12 @@ class _BetKeypadPanelState extends State<BetKeypadPanel> {
     if (activePlay == null) return false;
     if (!BetKeypadPanel.playMutexTokens.contains(key)) return false;
     return key != activePlay;
+  }
+
+  bool _isSpaceBlocked(String key) {
+    if (key != '空格') return false;
+    final t = widget.currentText;
+    return t.isEmpty || t.endsWith(' ');
   }
 }
 
@@ -329,7 +386,6 @@ class _ActionRow extends StatelessWidget {
               builder: (_) {
                 final action = _actions[i];
                 final wallet = action == '上分' || action == '下分';
-                // 封盘只锁投注。上分 / 下分跟钱包开关走，不跟 enabled。
                 final actionEnabled = !disabledActions.contains(action) &&
                     (wallet ? walletEnabled : enabled);
                 final color = !actionEnabled
@@ -404,12 +460,23 @@ class _KeyCellState extends State<_KeyCell> {
   Widget build(BuildContext context) {
     final fixedBg = _fixedBg;
     final isColorKey = fixedBg != null;
+    final isDelete = widget.label == '⌫';
     final pressBlue = _pressed && widget.enabled && !isColorKey;
     final textColor = !widget.enabled
         ? AppColors.textHint
         : pressBlue
             ? Colors.white
-            : const Color(0xFF666666);
+            : const Color(0xFF555555);
+    final Color tileBg;
+    if (isColorKey) {
+      tileBg = fixedBg!;
+    } else if (pressBlue) {
+      tileBg = AppColors.navBlue;
+    } else if (isDelete) {
+      tileBg = const Color(0xFFE4E7EC);
+    } else {
+      tileBg = Colors.white;
+    }
 
     return Listener(
       behavior: HitTestBehavior.opaque,
@@ -420,53 +487,31 @@ class _KeyCellState extends State<_KeyCell> {
         behavior: HitTestBehavior.opaque,
         onTap: widget.enabled ? widget.onTap : null,
         onLongPress: widget.enabled ? widget.onLongPress : null,
-        child: Center(
-          child: isColorKey
-              ? Opacity(
-                  opacity: widget.enabled ? (_pressed ? 0.78 : 1) : 0.45,
-                  child: Container(
-                    width: double.infinity,
-                    height: 38,
-                    margin: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: fixedBg,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      widget.label,
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: widget.label.length > 2 ? 13.sp : 17.sp,
-                        fontWeight: FontWeight.w600,
-                      ),
+        child: Opacity(
+          opacity: widget.enabled ? (isColorKey && _pressed ? 0.78 : 1) : 0.45,
+          child: Container(
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: tileBg,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: isDelete
+                ? Icon(
+                    Icons.backspace_outlined,
+                    size: 20.sp,
+                    color: pressBlue ? Colors.white : textColor,
+                  )
+                : Text(
+                    widget.label,
+                    style: TextStyle(
+                      color: isColorKey ? Colors.white : textColor,
+                      fontSize: widget.label.length > 2
+                          ? 13.sp
+                          : (widget.label.length > 1 ? 14.sp : 18.sp),
+                      fontWeight: isColorKey ? FontWeight.w600 : FontWeight.w500,
                     ),
                   ),
-                )
-              : Container(
-                  width: double.infinity,
-                  height: 38,
-                  margin: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: pressBlue ? AppColors.navBlue : Colors.transparent,
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: widget.label == '⌫'
-                      ? Icon(
-                          Icons.backspace_outlined,
-                          size: 22.sp,
-                          color: pressBlue ? Colors.white : textColor,
-                        )
-                      : Text(
-                          widget.label,
-                          style: TextStyle(
-                            fontSize: widget.label.length > 1 ? 15.sp : 20.sp,
-                            color: textColor,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                ),
+          ),
         ),
       ),
     );

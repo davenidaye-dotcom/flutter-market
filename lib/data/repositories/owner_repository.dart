@@ -351,6 +351,11 @@ class OwnerRepository {
     return _asMap(data);
   }
 
+  Future<Map<String, dynamic>> getHeaderSummary() async {
+    final data = await _client.get('/owner/manage/header');
+    return _asMap(data);
+  }
+
   Future<Map<String, dynamic>> getApplications(
     String kind, {
     String? day,

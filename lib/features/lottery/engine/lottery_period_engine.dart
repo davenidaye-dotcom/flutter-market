@@ -60,7 +60,7 @@ class _GameSlot {
 }
 
 /// 期态：距封盘用 sealAtEpochMs，封盘中用 openAtEpochMs，与 web `lotteryFeed` 同一套时刻。
-/// 聊天封盘线不在这里生成，只消费后端 WS / 历史消息。
+/// 聊天封盘线由推送帧和 provider 按同一消息号补行，引擎不造号码。
 final class LotteryPeriodEngine {
   /// 开奖中超过这段时间，才接受服务端仍在未来的同期开奖时刻。
   static const stuckDrawingGrace = Duration(milliseconds: 500);

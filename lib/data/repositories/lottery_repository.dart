@@ -240,7 +240,7 @@ class LotteryRepository {
     return page.messages;
   }
 
-  /// 会员：`GET /member/rooms/messages?gameType&size&beforeSeq`（beforeSeq 省略 = 最新一页）。
+  /// 会员/房主：最新一页（近 2 期仪式 + ≤50 条）。往上翻带 [beforeSeq]。
   Future<ChatPage> getChatPage({
     required String roomId,
     required String gameId,
@@ -249,17 +249,19 @@ class LotteryRepository {
     int? beforeSeq,
     int size = chatPageSize,
   }) async {
-    final dynamic data;
-    int? nextBeforeSeq;
-    bool? hasMore;
+    final _ = limit;
+    late final ({dynamic data, Map<String, String> headers}) res;
     if (asOwner) {
-      data = await _client.get(
+      res = await _client.getWithHeaders(
         '/owner/games/$gameId/messages',
-        query: {'limit': limit},
+        query: {
+          'size': size,
+          if (beforeSeq != null && beforeSeq > 0) 'beforeSeq': beforeSeq,
+        },
       );
     } else {
       final numeric = SessionStore.instance.numericForRoute(roomId);
-      final res = await _client.getWithHeaders(
+      res = await _client.getWithHeaders(
         '/member/rooms/messages',
         query: {
           'gameType': gameId,
@@ -268,11 +270,12 @@ class LotteryRepository {
           if (numeric != null && numeric.isNotEmpty) 'roomId': numeric,
         },
       );
-      data = res.data;
-      nextBeforeSeq = int.tryParse(res.headers['x-chat-next-before-seq'] ?? '');
-      final flag = res.headers['x-chat-has-more']?.toLowerCase();
-      if (flag == 'true' || flag == 'false') hasMore = flag == 'true';
     }
+    final data = res.data;
+    final nextBeforeSeq = int.tryParse(res.headers['x-chat-next-before-seq'] ?? '');
+    final flag = res.headers['x-chat-has-more']?.toLowerCase();
+    bool? hasMore;
+    if (flag == 'true' || flag == 'false') hasMore = flag == 'true';
     if (data is! List) return const ChatPage(messages: []);
     final messages = data
         .whereType<Map>()

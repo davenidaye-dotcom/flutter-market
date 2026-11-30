@@ -27,13 +27,21 @@ class BetInputBar extends StatelessWidget {
   final bool menuOpen;
   final bool keypadOpen;
   final bool enabled;
-  /// 封盘时不能输入投注，点输入框仍拉起键盘（上分 / 下分），加号菜单也可打开。
+  /// 加号菜单。房主不可下注时为 false。
   final bool menuEnabled;
   final bool submitting;
   /// 不可输入时的占位文案；默认「房主不可下注」
   final String? disabledHint;
 
   static double get _barH => 44.h;
+
+  /// 只排版末尾这一段。整段原文仍在 controller 里，发送不受影响。
+  static const visibleTail = 96;
+
+  static String visibleText(String text) {
+    if (text.length <= visibleTail) return text;
+    return '…${text.substring(text.length - visibleTail)}';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -53,10 +61,8 @@ class BetInputBar extends StatelessWidget {
           builder: (_, value, _) {
             final empty = value.text.trim().isEmpty;
             final canSend = enabled && !submitting && !empty;
-            // 封盘不能发注。有残留文字时也留加号，方便打开上分下分菜单。
             final showSend = enabled && !empty;
             final allowMenu = menuEnabled && !submitting;
-            // 封盘不能打字，但要点输入框把键盘拉起来，才能点上分 / 下分。
             final allowKeypad = (enabled || menuEnabled) && !submitting;
             return Row(
               // 单行：输入框高度=按钮高度，底对齐=视觉居中
@@ -87,7 +93,7 @@ class BetInputBar extends StatelessWidget {
                         ),
                       ),
                       child: Text(
-                        empty ? hint : value.text,
+                        empty ? hint : BetInputBar.visibleText(value.text),
                         softWrap: true,
                         style: TextStyle(
                           fontSize: 14.sp,

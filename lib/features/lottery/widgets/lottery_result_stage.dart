@@ -25,6 +25,14 @@ abstract final class LotteryResultTheme {
       'assets/lottery/draw_podium/car_front_$number.png';
 }
 
+/// 按实际上屏尺寸解码，避免历史开奖卡把原图像素整张解进内存。
+int _decodePx(double logical, double dpr) {
+  final px = (logical * dpr).ceil();
+  if (px < 1) return 1;
+  if (px > 1280) return 1280;
+  return px;
+}
+
 /// 暗色壳。
 class LotteryResultShell extends StatelessWidget {
   const LotteryResultShell({
@@ -229,11 +237,20 @@ class LotteryDrawPodiumScene extends StatelessWidget {
         fit: StackFit.expand,
         children: [
           Positioned.fill(
-            child: Image.asset(
-              LotteryResultTheme.assetBg,
-              fit: BoxFit.cover,
-              alignment: Alignment.bottomCenter,
-              errorBuilder: (_, _, _) => const ColoredBox(color: Color(0xFF0E1524)),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final dpr = MediaQuery.devicePixelRatioOf(context);
+                return Image.asset(
+                  LotteryResultTheme.assetBg,
+                  fit: BoxFit.cover,
+                  alignment: Alignment.bottomCenter,
+                  cacheWidth: _decodePx(constraints.maxWidth, dpr),
+                  cacheHeight: _decodePx(constraints.maxHeight, dpr),
+                  filterQuality: FilterQuality.low,
+                  errorBuilder: (_, _, _) =>
+                      const ColoredBox(color: Color(0xFF0E1524)),
+                );
+              },
             ),
           ),
           Positioned(
@@ -345,7 +362,19 @@ class _RankBadge extends StatelessWidget {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              Image.asset(asset, fit: BoxFit.fill),
+              Image.asset(
+                asset,
+                fit: BoxFit.fill,
+                cacheWidth: _decodePx(
+                  height * 560 / 590,
+                  MediaQuery.devicePixelRatioOf(context),
+                ),
+                cacheHeight: _decodePx(
+                  height,
+                  MediaQuery.devicePixelRatioOf(context),
+                ),
+                filterQuality: FilterQuality.low,
+              ),
               if (title != null)
                 Align(
                   alignment: const Alignment(0, -0.78),
@@ -436,6 +465,7 @@ class _RankedCar extends StatelessWidget {
         final nx = flip ? 1 - fx : fx;
         final numW = iw * this.numW;
         final numH = ih * this.numH;
+        final dpr = MediaQuery.devicePixelRatioOf(context);
         return Stack(
           children: [
             Positioned(
@@ -445,7 +475,13 @@ class _RankedCar extends StatelessWidget {
               height: ih,
               child: Transform.flip(
                 flipX: flip,
-                child: Image.asset(asset, fit: BoxFit.fill),
+                child: Image.asset(
+                  asset,
+                  fit: BoxFit.fill,
+                  cacheWidth: _decodePx(iw, dpr),
+                  cacheHeight: _decodePx(ih, dpr),
+                  filterQuality: FilterQuality.low,
+                ),
               ),
             ),
             Positioned(

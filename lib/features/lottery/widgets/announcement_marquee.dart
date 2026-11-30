@@ -2,12 +2,20 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import '../../../config/theme/app_colors.dart';
+import '../services/chat_diag.dart';
 
 /// 彩种列表顶栏公告：匀速连续滚动，下一段紧跟上一段。
 class AnnouncementMarquee extends StatefulWidget {
-  const AnnouncementMarquee({super.key, required this.text});
+  const AnnouncementMarquee({
+    super.key,
+    required this.text,
+    this.active = true,
+  });
 
   final String text;
+
+  /// 聊天盖住大厅时停掉逐帧位移，避免和游戏里的滑动抢界面线程。
+  final bool active;
 
   @override
   State<AnnouncementMarquee> createState() => _AnnouncementMarqueeState();
@@ -16,7 +24,7 @@ class AnnouncementMarquee extends StatefulWidget {
 class _AnnouncementMarqueeState extends State<AnnouncementMarquee>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
-  Duration _elapsed = Duration.zero;
+  final ValueNotifier<Duration> _elapsed = ValueNotifier(Duration.zero);
 
   /// 当前这段文案开始滚动的时刻。换文案才重置，宽度变化不打断。
   Duration _origin = Duration.zero;
@@ -35,13 +43,29 @@ class _AnnouncementMarqueeState extends State<AnnouncementMarquee>
     super.initState();
     _ticker = createTicker((elapsed) {
       if (!mounted) return;
-      setState(() => _elapsed = elapsed);
-    })..start();
+      _elapsed.value = elapsed;
+    });
+    if (widget.active) _ticker.start();
+  }
+
+  @override
+  void didUpdateWidget(covariant AnnouncementMarquee oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active) {
+      if (!_ticker.isActive) {
+        _ticker.start();
+        ChatDiag.event('marquee', {'run': 1});
+      }
+    } else if (_ticker.isActive) {
+      _ticker.stop();
+      ChatDiag.event('marquee', {'run': 0});
+    }
   }
 
   @override
   void dispose() {
     _ticker.dispose();
+    _elapsed.dispose();
     super.dispose();
   }
 
@@ -65,7 +89,7 @@ class _AnnouncementMarqueeState extends State<AnnouncementMarquee>
       }
       setState(() {
         if (text != _measuredText) {
-          _origin = _elapsed;
+          _origin = _elapsed.value;
         }
         _viewportWidth = vw;
         _measuredText = text;
@@ -111,27 +135,34 @@ class _AnnouncementMarqueeState extends State<AnnouncementMarquee>
                         overflow: TextOverflow.clip,
                       );
                     }
-                    final seconds = (_elapsed - _origin).inMicroseconds / 1000000.0;
-                    final dx = -((seconds * _pxPerSec) % cycle);
                     final copies = (vw / cycle).ceil() + 2;
-                    // OverflowBox：滚动条比视口宽时不触发 RenderFlex overflow（仍由外层 ClipRect 裁切）
+                    final strip = Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var i = 0; i < copies; i++) ...[
+                          SizedBox(
+                            width: _textWidth,
+                            child: Text(text, style: style, maxLines: 1, softWrap: false),
+                          ),
+                          const SizedBox(width: _gap),
+                        ],
+                      ],
+                    );
                     return OverflowBox(
                       maxWidth: double.infinity,
                       alignment: Alignment.centerLeft,
-                      child: Transform.translate(
-                        offset: Offset(dx, 0),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            for (var i = 0; i < copies; i++) ...[
-                              SizedBox(
-                                width: _textWidth,
-                                child: Text(text, style: style, maxLines: 1, softWrap: false),
-                              ),
-                              const SizedBox(width: _gap),
-                            ],
-                          ],
-                        ),
+                      child: ValueListenableBuilder<Duration>(
+                        valueListenable: _elapsed,
+                        builder: (_, elapsed, child) {
+                          final seconds =
+                              (elapsed - _origin).inMicroseconds / 1000000.0;
+                          final dx = -((seconds * _pxPerSec) % cycle);
+                          return Transform.translate(
+                            offset: Offset(dx, 0),
+                            child: child,
+                          );
+                        },
+                        child: strip,
                       ),
                     );
                   },

@@ -33,7 +33,7 @@ class _LotteryHallPageState extends ConsumerState<LotteryHallPage>
   @override
   bool get wantKeepAlive => true;
 
-  /// 关闭下注页不销毁，再进同彩种秒开。最多保活 4 个彩种（与当前 PK10 上线数一致）。
+  /// 最近几个彩种 Overlay 保活。切游戏只换可见性，避免整页 ChatBetPage 重建。
   static const _maxKeptChats = 4;
   final Map<String, OverlayEntry> _chatOverlays = {};
   final List<String> _chatLru = [];
@@ -47,7 +47,7 @@ class _LotteryHallPageState extends ConsumerState<LotteryHallPage>
       final live =
           ref.read(roomLotteryLiveProvider(widget.roomId).notifier);
       await live.ensureLoaded();
-      // 进房即预热磁盘 + 各彩种 15 期，点开下注页才能秒画。
+      // 进房只暖磁盘缓存。开奖历史和聊天首页等点开彩种再拉。
       unawaited(live.ensureChatBufferLoaded());
       unawaited(live.ensureDrawHistoryPreloaded());
     });
@@ -60,9 +60,9 @@ class _LotteryHallPageState extends ConsumerState<LotteryHallPage>
     final id = _activeChatGameId!;
     _activeChatGameId = null;
     _chatOverlays[id]?.markNeedsBuild();
-    ref
-        .read(roomLotteryLiveProvider(widget.roomId).notifier)
-        .resumeFromInteraction();
+    final live = ref.read(roomLotteryLiveProvider(widget.roomId).notifier);
+    live.setOpenGameId(null);
+    live.resumeFromInteraction();
     if (mounted) setState(() {});
   }
 
@@ -92,11 +92,11 @@ class _LotteryHallPageState extends ConsumerState<LotteryHallPage>
       _chatOverlays[prev]?.markNeedsBuild();
     }
 
+    final live = ref.read(roomLotteryLiveProvider(widget.roomId).notifier);
+    live.setOpenGameId(gameId);
     // 仅从大厅进聊天时暂停 ticker/落盘；保活彩种间切换勿重复 pause（计数堆高会永久停表）
     if (prev == null) {
-      ref
-          .read(roomLotteryLiveProvider(widget.roomId).notifier)
-          .pauseForInteraction();
+      live.pauseForInteraction();
     }
     _activeChatGameId = gameId;
     _touchChatLru(gameId);
@@ -161,6 +161,9 @@ class _LotteryHallPageState extends ConsumerState<LotteryHallPage>
     _chatOverlays.clear();
     _chatLru.clear();
     _activeChatGameId = null;
+    try {
+      ref.read(roomLotteryLiveProvider(widget.roomId).notifier).setOpenGameId(null);
+    } catch (_) {}
     super.dispose();
   }
 
@@ -243,6 +246,7 @@ class _LotteryHallPageState extends ConsumerState<LotteryHallPage>
                 ),
                 AnnouncementMarquee(
                   text: announcement,
+                  active: !_chatVisible,
                 ),
                 Expanded(
                   child: !ready

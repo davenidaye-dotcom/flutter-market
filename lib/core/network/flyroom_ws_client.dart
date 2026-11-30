@@ -207,6 +207,7 @@ class FlyroomWsClient {
     'ROOM_NAME': 3,
     'ROOM_GAMES_CHANGED': 3,
     'OWNER_DASH_DIRTY': 3,
+    'OWNER_DASH_SNAPSHOT': 3,
     'CS_MESSAGE': 3,
     'APPLY_NOTICE': 3,
     'ROOM_GRANTED': 0,

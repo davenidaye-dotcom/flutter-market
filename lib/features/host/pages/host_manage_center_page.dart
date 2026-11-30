@@ -17,7 +17,6 @@ import '../../lottery/providers/lottery_live_provider.dart';
 import '../../profile/app_release.dart';
 import '../../profile/pages/profile_page.dart';
 import '../data/host_mock.dart';
-import '../providers/host_dash_dirty_provider.dart';
 import '../providers/host_pending_audit_provider.dart';
 import '../widgets/host_ui.dart';
 import 'fly/fly_hub_page.dart';
@@ -39,7 +38,10 @@ class _HostManageCenterPageState extends ConsumerState<HostManageCenterPage>
     with AutomaticKeepAliveClientMixin {
   Map<String, dynamic> _dash = {};
   bool _loading = true;
-  Timer? _dashDirtyTimer;
+  int _dashV = -1;
+  String _dashDay = '';
+  StreamSubscription<Map<String, dynamic>>? _dashSub;
+  bool _dashBound = false;
 
   @override
   bool get wantKeepAlive => true;
@@ -47,21 +49,57 @@ class _HostManageCenterPageState extends ConsumerState<HostManageCenterPage>
   @override
   void initState() {
     super.initState();
-    Future.microtask(_loadDash);
+    Future.microtask(_boot);
   }
 
   @override
   void dispose() {
-    _dashDirtyTimer?.cancel();
+    _dashSub?.cancel();
+    _dashSub = null;
+    try {
+      ref
+          .read(roomLotteryLiveProvider(widget.roomId).notifier)
+          .setDashSubscribed(false);
+    } catch (_) {}
     super.dispose();
   }
 
-  /// WS 脏信号：防抖 400ms 重拉，与「今日统计」同源。
-  void _scheduleDashRefresh() {
-    _dashDirtyTimer?.cancel();
-    _dashDirtyTimer = Timer(const Duration(milliseconds: 400), () {
-      if (!mounted) return;
-      unawaited(_loadDash());
+  Future<void> _boot() async {
+    await _loadDash();
+    if (!mounted) return;
+    _bindDashWs();
+  }
+
+  void _bindDashWs() {
+    if (_dashBound) return;
+    _dashBound = true;
+    final live = ref.read(roomLotteryLiveProvider(widget.roomId).notifier);
+    _dashSub = live.dashSnapshots.listen(_onDashSnap);
+    live.setDashSubscribed(true);
+  }
+
+  void _onDashSnap(Map<String, dynamic> snap) {
+    if (!mounted) return;
+    _applyDash(snap, force: false);
+  }
+
+  void _applyDash(Map<String, dynamic> data, {required bool force}) {
+    if (!mounted) return;
+    if (data.isEmpty) {
+      if (force) setState(() => _loading = false);
+      return;
+    }
+    final v = int.tryParse('${data['v'] ?? ''}') ?? 0;
+    final day = '${data['businessDate'] ?? ''}'.trim();
+    if (!force) {
+      final sameDay = day.isEmpty || _dashDay.isEmpty || day == _dashDay;
+      if (sameDay && v <= _dashV) return;
+    }
+    setState(() {
+      _dash = Map<String, dynamic>.from(data);
+      _loading = false;
+      _dashV = v;
+      if (day.isNotEmpty) _dashDay = day;
     });
   }
 
@@ -70,18 +108,7 @@ class _HostManageCenterPageState extends ConsumerState<HostManageCenterPage>
       final repo = ref.read(ownerRepositoryProvider);
       final data = Map<String, dynamic>.from(await repo.getDashboard());
       if (!mounted) return;
-      setState(() {
-        _dash = data;
-        _loading = false;
-      });
-      // 飞单余额与飞单管理页同源；不挡住首页
-      unawaited(() async {
-        try {
-          final credit = await repo.getFeipanCredit();
-          if (!mounted || credit['available'] == null) return;
-          setState(() => _dash['flyOrderBalance'] = credit['available']);
-        } catch (_) {}
-      }());
+      _applyDash(data, force: true);
       unawaited(ref.read(hostPendingAuditProvider.notifier).refresh());
     } catch (e) {
       if (!mounted) return;
@@ -103,11 +130,6 @@ class _HostManageCenterPageState extends ConsumerState<HostManageCenterPage>
   Widget build(BuildContext context) {
     super.build(context);
     final roomId = widget.roomId;
-    // ShellBranchGate 仅当前 Tab 挂载本页；离开 Tab 即 dispose，无需额外可见性判断。
-    ref.listen<int>(hostDashDirtyProvider(roomId), (prev, next) {
-      if (prev == next) return;
-      _scheduleDashRefresh();
-    });
     final pending = ref.watch(hostPendingAuditProvider);
     return AppPageScaffold(
       body: GradientBackground(

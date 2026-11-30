@@ -18,11 +18,11 @@ import '../../../data/repositories/providers.dart';
 import '../../../shared/format/game_series.dart';
 import '../../auth/providers/auth_session_provider.dart';
 import '../../host/providers/host_apply_notice_provider.dart';
-import '../../host/providers/host_dash_dirty_provider.dart';
 import '../../room/cs_unread.dart';
 import '../engine/lottery_period_engine.dart';
 import '../hall_title.dart';
 import '../services/bet_executor.dart';
+import '../services/chat_diag.dart';
 import '../services/chat_push_cache.dart';
 import '../utils/bet_receipt_format.dart';
 import '../utils/check_card_format.dart';
@@ -130,6 +130,7 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
           betConfirm: SessionStore.instance.betConfirm,
         )) {
     ShieldGate.addPortListener(_onShieldPortChanged);
+    ChatDiag.startFrames();
   }
 
   void _onShieldPortChanged() {
@@ -168,6 +169,8 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
   Timer? _showQuickPoll;
   Future<void>? _wsConnectInflight;
   final Set<String> _wsSubscribedTopics = {};
+  bool _dashSubscribed = false;
+  final _dashSnapController = StreamController<Map<String, dynamic>>.broadcast();
   final _chatPushController = StreamController<LotteryChatPush>.broadcast();
   /// RESYNC 后台补拉完成：页面据此整表重算（gameId 或 '*'）。
   final _chatResyncController = StreamController<String>.broadcast();
@@ -200,7 +203,6 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
   );
   final _csPushController = StreamController<CsChatPush>.broadcast();
   bool _drawHistoryPreloaded = false;
-  Future<void>? _drawHistoryPreload;
   final Map<String, Future<void>> _drawLoadByGame = {};
   final Map<String, Future<void>> _gameTimelinePreloadByGame = {};
   final Map<String, List<HistoryDrawRow>> _apiDrawRowsByGame = {};
@@ -222,6 +224,8 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
   Set<String>? _periodSyncPending;
   /// 进聊天页装载中：禁止封盘抢先上屏。
   final Set<String> _chatBootstrapping = {};
+  /// 当前打开的彩种。空表示人在大厅，只订轻量期态。
+  String? _openGameId;
   /// 防 SETTLE_RESULT 重复乐观加分（多实例/重推）
   final Set<String> _settleOptimisticApplied = {};
   /// 这一期结算的顶栏快照。查询和仍是结算前的合计都不能盖住它。
@@ -238,6 +242,8 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
   /// 开奖卡或封盘线已上屏、同期核对卡还没到时，每期只补拉一次聊天页。
   final Map<String, Timer> _checkCardPullTimers = {};
   final Set<String> _checkCardPullOnce = {};
+  /// 封盘预警、封盘线、核对补拉每期只做一次。每秒重写会整表扫缓存。
+  final Set<String> _ceremonyOnce = {};
   /// gameType → 近50期长龙 items（与后端 LONG_DRAGON / HTTP 同源）
   final Map<String, List<Map<String, dynamic>>> _longDragonByGame = {};
 
@@ -311,6 +317,28 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       ChatPushCache.instance.resumePersist();
       state = state.copyWith(interactionPaused: false);
       _ensureTickerRunning();
+    }
+  }
+
+  Stream<Map<String, dynamic>> get dashSnapshots => _dashSnapController.stream;
+
+  /// 管理中心可见才订 room:{id}:dash。离开 Tab 必须关掉。
+  void setDashSubscribed(bool on) {
+    if (_dashSubscribed == on) return;
+    _dashSubscribed = on;
+    _syncWsSubscriptions();
+  }
+
+  /// 打开一个彩种：先订这个彩种的房间频道。空则回到大厅轻量期态。
+  void setOpenGameId(String? gameId) {
+    final next = (gameId ?? '').trim();
+    final normalized = next.isEmpty ? null : next;
+    if (_openGameId == normalized) return;
+    _openGameId = normalized;
+    _syncWsSubscriptions();
+    _syncDrawingWatchdog();
+    if (normalized != null && mounted) {
+      _ensureLiveCeremony(normalized);
     }
   }
 
@@ -402,7 +430,6 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
 
   Future<void> retryLoad() async {
     _loading = null;
-    _drawHistoryPreload = null;
     _drawHistoryPreloaded = false;
     _gameTimelinePreloadByGame.clear();
     _engine.reset();
@@ -442,13 +469,13 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
     final rev = seenRev ?? _pointsRev;
     if (_ref.read(authSessionProvider).isHostSide) {
       try {
-        final dash = await _ref.read(ownerRepositoryProvider).getDashboard();
+        final header = await _ref.read(ownerRepositoryProvider).getHeaderSummary();
         if (!mounted || rev != _pointsRev) return;
         state = state.copyWith(
-          points: _toNum(dash['balance']),
-          turnover: _toNum(dash['turnover']),
-          winLoss: _toNum(dash['playerWinLoss']),
-          rebate: _toNum(dash['rebate']),
+          points: _toNum(header['balance']),
+          turnover: _toNum(header['turnover']),
+          winLoss: _toNum(header['playerWinLoss'] ?? header['winLoss']),
+          rebate: _toNum(header['rebate']),
         );
       } catch (_) {}
       return;
@@ -515,7 +542,7 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
     final inflight = _drawLoadByGame[gameId];
     if (inflight != null) {
       await inflight;
-      return _drawHistoryHasMoreByGame[gameId] ?? false;
+      if (!(_drawHistoryHasMoreByGame[gameId] ?? false)) return false;
     }
     final nextPage = (_drawHistoryPageByGame[gameId] ?? 1) + 1;
     final future = _fetchDrawHistoryRowsFromApi(
@@ -678,23 +705,14 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
   // ── chat timeline ──
 
   Future<void> ensureDrawHistoryPreloaded() async {
-    if (_drawHistoryPreloaded) return;
-    if (!state.ready) await ensureLoaded();
-    if (!mounted || !state.ready || state.games.isEmpty) return;
-    try {
-      await (_drawHistoryPreload ??= _preloadAllGameTimelines());
-    } finally {
-      if (!_drawHistoryPreloaded) {
-        _drawHistoryPreload = null;
-      }
-    }
+    // 进房不再预拉全部彩种。磁盘缓冲够首屏；点开哪个再 HTTP 拉哪个。
+    await ensureChatBufferLoaded();
+    _drawHistoryPreloaded = true;
   }
 
   Future<void> ensureGameTimelinePreloaded(String gameId) async {
     if (gameId.isEmpty) return;
     await ensureChatBufferLoaded();
-    await ensureDrawHistoryPreloaded();
-    // 仍可能落后：单彩种再拉一次 15 期（暖也不能跳过历史核对）
     await _preloadGameTimeline(gameId);
   }
 
@@ -737,29 +755,25 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
     _chatBootstrapping.add(gameId);
     try {
       await ensureChatBufferLoaded();
-
-      // 先开奖后消息：核对依赖开奖卡；HTTP 必须打，与本地缓存无关。
-      await refreshDrawHistoryRows(gameId);
       if (!mounted) return;
-
-      await loadChatMessagesFromServer(gameId);
-      if (!mounted) return;
-
-      if (forceNetwork && !isChatTimelineWarm(gameId)) {
-        await refreshDrawHistoryRows(gameId);
-        if (!mounted) return;
-        await loadChatMessagesFromServer(gameId);
-      }
+      // 先用缓存 seq 垫一档，首页 HTTP 再用响应头盖成精确游标。
+      // 暖启动也不能跳过首页：不上网就没有 X-Chat-Next-Before-Seq，上拉会停住。
+      _ensureChatHistoryCursor(gameId);
+      await Future.wait([
+        refreshDrawHistoryRows(gameId),
+        loadChatMessagesFromServer(gameId),
+      ]);
     } finally {
       _chatBootstrapping.remove(gameId);
+      if (mounted) _ensureLiveCeremony(gameId);
     }
   }
 
   bool isChatTimelineWarm(String gameId) {
     if (gameId.isEmpty) return false;
-    // 有任意已推送消息即暖；缺期开奖卡不再强制回补聊天
+    // 有任意已推送消息即暖。不在这里排时间线，避免进聊天为了一个布尔值卡住界面。
     return ChatPushCache.instance
-        .timelineForGame(roomId, gameId, syntheticSeals: true)
+        .messagesForGameTimeline(roomId, gameId)
         .isNotEmpty;
   }
 
@@ -788,14 +802,12 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       ChatPushCache.instance.dropGame(roomId, gameId);
       _chatHistory.remove(gameId);
       _ingestServerChatMessages(gameId, page.messages);
-      if (!isHost) {
-        _noteNewestPage(
-          gameId,
-          page.messages,
-          nextBeforeSeq: page.nextBeforeSeq,
-          hasMore: page.hasMore,
-        );
-      }
+      _noteNewestPage(
+        gameId,
+        page.messages,
+        nextBeforeSeq: page.nextBeforeSeq,
+        hasMore: page.hasMore,
+      );
       _bumpDrawCache();
       if (!_chatResyncController.isClosed) {
         _chatResyncController.add(gameId);
@@ -815,14 +827,12 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
           );
       if (!mounted) return;
       _ingestServerChatMessages(gameId, page.messages);
-      if (!isHost) {
-        _noteNewestPage(
-          gameId,
-          page.messages,
-          nextBeforeSeq: page.nextBeforeSeq,
-          hasMore: page.hasMore,
-        );
-      }
+      _noteNewestPage(
+        gameId,
+        page.messages,
+        nextBeforeSeq: page.nextBeforeSeq,
+        hasMore: page.hasMore,
+      );
       _bumpDrawCache();
     } catch (_) {}
   }
@@ -868,29 +878,47 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
     if (prev != null && prev.advanced) return;
     // 有头的精确游标优先；/all 兜底不覆盖已有的精确游标
     if (derivedOnly && prev != null && prev.exact) return;
+    final min = _minBetSeq(msgs) ?? _minAnySeq(msgs);
     if (nextBeforeSeq != null) {
+      final cursor = nextBeforeSeq > 0 ? nextBeforeSeq : (min ?? 0);
       _chatHistory[gameId] = _ChatHistoryState(
-        nextBeforeSeq: nextBeforeSeq,
-        hasMore: (hasMore ?? nextBeforeSeq > 0) && nextBeforeSeq > 0,
-        exact: true,
+        nextBeforeSeq: cursor,
+        hasMore: hasMore ?? cursor > 0,
+        exact: nextBeforeSeq > 0,
       );
       return;
     }
-    final min = _minBetSeq(msgs);
-    final size = LotteryRepository.chatPageSize;
-    final betCount = msgs
-        .where((m) =>
-            m.type == ChatMessageType.text ||
-            m.type == ChatMessageType.betReceipt)
-        .length;
-    // 响应里没有 seq（旧服务端）：不支持翻页，保持现有行为
+    // 首页只物化近几期，条数不到 50 不等于没有更早。没带头时有 seq 就当还能翻。
     _chatHistory[gameId] = _ChatHistoryState(
-      nextBeforeSeq: min == null ? 0 : min + 1,
-      hasMore: min != null && (hasMore ?? betCount >= size),
+      nextBeforeSeq: min ?? 0,
+      hasMore: min != null && min > 0 && (hasMore ?? true),
+    );
+  }
+
+  int? _minAnySeq(List<ChatMessageModel> msgs) {
+    int? min;
+    for (final m in msgs) {
+      if (m.seq <= 0) continue;
+      if (min == null || m.seq < min) min = m.seq;
+    }
+    return min;
+  }
+
+  /// 首页 HTTP 回来前：用缓存里最小 seq 垫游标，避免上拉被当成没有更多。
+  void _ensureChatHistoryCursor(String gameId) {
+    if (gameId.isEmpty || _chatHistory[gameId] != null) return;
+    final msgs = ChatPushCache.instance.messagesForGameTimeline(roomId, gameId);
+    if (msgs.isEmpty) return;
+    final min = _minBetSeq(msgs) ?? _minAnySeq(msgs);
+    if (min == null || min <= 0) return;
+    _chatHistory[gameId] = _ChatHistoryState(
+      nextBeforeSeq: min,
+      hasMore: true,
     );
   }
 
   bool chatHistoryHasMore(String gameId) {
+    _ensureChatHistoryCursor(gameId);
     final st = _chatHistory[gameId];
     if (st == null || !st.hasMore) return false;
     return ChatPushCache.instance.windowedCount(roomId, gameId) <
@@ -899,6 +927,7 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
 
   /// 滚到顶：加载上一页并并入缓存最前面。返回本次新增条数（0 = 没有更多）。
   Future<int> loadOlderChatMessages(String gameId) {
+    _ensureChatHistoryCursor(gameId);
     final st = _chatHistory[gameId];
     if (st == null || !chatHistoryHasMore(gameId)) return Future.value(0);
     return st.inflight ??= _loadOlderChat(gameId, st).whenComplete(() {
@@ -908,9 +937,11 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
 
   Future<int> _loadOlderChat(String gameId, _ChatHistoryState st) async {
     try {
+      final isHost = _ref.read(authSessionProvider).isHostSide;
       final page = await _ref.read(lotteryRepositoryProvider).getChatPage(
             roomId: roomId,
             gameId: gameId,
+            asOwner: isHost,
             beforeSeq: st.nextBeforeSeq,
             size: LotteryRepository.chatPageSize,
           );
@@ -927,7 +958,7 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       st.hasMore = page.messages.isNotEmpty &&
           next != null &&
           next > 0 &&
-          (page.hasMore ?? page.messages.length >= LotteryRepository.chatPageSize);
+          (page.hasMore ?? true);
       if (ChatPushCache.instance.windowedCount(roomId, gameId) >=
           ChatPushCache.chatWindowSize) {
         st.hasMore = false;
@@ -1063,40 +1094,10 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
 
   Future<void> _preloadGameTimelineImpl(String gameId) async {
     if (!mounted) return;
-    // 开奖始终 HTTP 覆盖；消息也始终拉（暖只表示开奖够用，不能挡核对/下注）。
-    await refreshDrawHistoryRows(gameId);
-    if (!mounted) return;
-    await loadChatMessagesFromServer(gameId);
-  }
-
-  Future<void> _preloadAllGameTimelines() async {
-    if (!mounted) return;
-    await ChatPushCache.instance.ensureRoomLoaded(roomId);
-    final gameIds = state.games
-        .map((g) => g.id)
-        .where((id) => id.isNotEmpty)
-        .toList(growable: false);
-    if (gameIds.isEmpty) {
-      if (mounted) _drawHistoryPreloaded = true;
-      return;
-    }
-
-    try {
-      final isHost = _ref.read(authSessionProvider).isHostSide;
-      // 先开奖再消息，避免并行竞态把核对挂起后忘了 flush。
-      await Future.wait(gameIds.map(refreshDrawHistoryRows));
-      if (!mounted) return;
-      if (isHost) {
-        await Future.wait(gameIds.map(loadChatMessagesFromServer));
-      } else {
-        await loadAllChatMessagesFromServer();
-      }
-    } catch (_) {}
-
-    if (mounted) {
-      _drawHistoryPreloaded = true;
-      _bumpDrawCache();
-    }
+    await Future.wait([
+      refreshDrawHistoryRows(gameId),
+      loadChatMessagesFromServer(gameId),
+    ]);
   }
 
   // ── load / HTTP refresh ──
@@ -1157,7 +1158,6 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       if (games.any((g) => g.previousResults.isEmpty)) {
         _scheduleRefreshGamesFromServer();
       }
-      _drawHistoryPreload = null;
       _drawHistoryPreloaded = false;
       unawaited(ensureDrawHistoryPreloaded());
       // member/owner games 常缺 seal 字段：公开期数对齐 web，避免假 10s 封盘窗
@@ -1214,11 +1214,11 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
         }
       } catch (_) {}
       try {
-        final dash = await _ref.read(ownerRepositoryProvider).getDashboard();
-        points = _toNum(dash['balance']);
-        turnover = _toNum(dash['turnover']);
-        winLoss = _toNum(dash['playerWinLoss']);
-        rebate = _toNum(dash['rebate']);
+        final header = await _ref.read(ownerRepositoryProvider).getHeaderSummary();
+        points = _toNum(header['balance']);
+        turnover = _toNum(header['turnover']);
+        winLoss = _toNum(header['playerWinLoss'] ?? header['winLoss']);
+        rebate = _toNum(header['rebate']);
       } catch (_) {}
       showQuickHttpSeq = ++_showQuickHttpSeq;
       showQuickSeen = _showQuickRev;
@@ -1516,16 +1516,21 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       _publishGames();
       _bumpUiTick();
     }
+    _ensureLiveCeremony(gameId);
     // 开奖瞬间不刷钱包：避免与开奖卡上屏抢同一帧；余额以 SETTLE_RESULT 对齐。
     _ensureTickerRunning();
     _syncDrawingWatchdog();
   }
 
-  void _applySecondTickResult(PeriodTickResult result) {
+  void _applySecondTickResult(
+    PeriodTickResult result, {
+    bool publishGames = false,
+  }) {
     for (final draw in result.draws) {
       _pushDrawChat(draw.gameId, draw.issue, draw.ranks);
     }
-    if (result.changed) {
+    // 倒计时每秒变，不能因此 copyWith games：大厅会整表通知两次。
+    if (publishGames || result.draws.isNotEmpty) {
       _publishGames();
     }
     _bumpUiTick();
@@ -1837,12 +1842,16 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       }
       return;
     }
+    final open = _openGameId?.trim() ?? '';
     final desired = <String>{
       'room:$roomNumeric:sys',
       // 申请里有金额和账号，只给房主连接订。玩家走 user 频道也收不到这间房的审核。
       if (_wsIsHost) 'room:$roomNumeric:apply',
-      for (final g in state.games)
-        if (g.id.isNotEmpty) 'room:$roomNumeric:game:${g.id}',
+      if (_wsIsHost && _dashSubscribed) 'room:$roomNumeric:dash',
+      if (open.isNotEmpty)
+        'room:$roomNumeric:game:$open'
+      else
+        'room:$roomNumeric:hall',
     };
     for (final t in _wsSubscribedTopics.difference(desired)) {
       client.unsubscribe(t);
@@ -2014,9 +2023,8 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       return;
     }
 
-    // 管理中心看板脏标记（飞单余额/流水等）：仅通知页面防抖重拉。
-    if (type == 'OWNER_DASH_DIRTY') {
-      _markOwnerDashDirty(payload);
+    if (type == 'OWNER_DASH_SNAPSHOT') {
+      _onOwnerDashSnapshot(payload);
       return;
     }
 
@@ -2337,19 +2345,19 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
     if (!mounted || watch == null || watch.gen != gen || watch.aligned) return;
     try {
       if (watch.host) {
-        final dash = await _ref.read(ownerRepositoryProvider).getDashboard();
+        final header = await _ref.read(ownerRepositoryProvider).getHeaderSummary();
         if (!mounted || _settleWatch?.gen != gen || _settleWatch!.aligned) return;
-        final turn = _toNum(dash['turnover']);
-        final wl = _toNum(dash['playerWinLoss']);
+        final turn = _toNum(header['turnover']);
+        final wl = _toNum(header['playerWinLoss'] ?? header['winLoss']);
         if (_sameMoney(turn, watch.turnover) && _sameMoney(wl, watch.winLoss)) {
           _armSettleProbe(watch, index + 1);
           return;
         }
         state = state.copyWith(
-          points: _toNum(dash['balance']),
+          points: _toNum(header['balance']),
           turnover: turn,
           winLoss: wl,
-          rebate: _toNum(dash['rebate']),
+          rebate: _toNum(header['rebate']),
         );
       } else {
         final wallet = await _ref.read(walletRepositoryProvider).getSummary(roomId);
@@ -2821,7 +2829,6 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       }
       return;
     }
-    _bumpHostDashDirty();
     final nextTurnover = hasTurnover ? _toNum(turnRaw) : null;
     final nextWinLoss = hasWinLoss ? _toNum(wlRaw) : null;
     state = state.copyWith(
@@ -2837,18 +2844,15 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
     );
   }
 
-  void _markOwnerDashDirty(Map<String, dynamic> payload) {
-    final rid = '${payload['roomId'] ?? ''}'.trim();
-    if (rid.isNotEmpty && !_csRoomMatches(rid)) return;
+  void _onOwnerDashSnapshot(Map<String, dynamic> payload) {
+    if (!_dashSubscribed) return;
     if (!_wsIsHost && !_ref.read(authSessionProvider).isHostSide) {
       return;
     }
-    _bumpHostDashDirty();
-  }
-
-  void _bumpHostDashDirty() {
-    final n = _ref.read(hostDashDirtyProvider(roomId));
-    _ref.read(hostDashDirtyProvider(roomId).notifier).state = n + 1;
+    final rid = '${payload['roomId'] ?? ''}'.trim();
+    if (rid.isNotEmpty && !_csRoomMatches(rid)) return;
+    if (_dashSnapController.isClosed) return;
+    _dashSnapController.add(Map<String, dynamic>.from(payload));
   }
 
   Map<String, dynamic> _wsPayload(Map<String, dynamic> event) {
@@ -2872,6 +2876,7 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
     final idx = topic.indexOf(marker);
     if (idx >= 0) return topic.substring(idx + marker.length);
     if (topic.startsWith('game:')) return topic.substring(5);
+    if (topic.endsWith(':hall')) return null;
     return topic.split(':').lastOrNull;
   }
 
@@ -2900,6 +2905,12 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
     final text = (payload['text'] ?? payload['content'] ?? '').toString().trim();
     if (text.isEmpty) return;
     final issue = (payload['issueNo']?.toString() ?? '').trim();
+    ChatDiag.event('seal-ws', {
+      'type': type,
+      'game': gameType,
+      'issue': issue,
+      'text': text.replaceAll('\n', ' '),
+    });
     final key = issue.isEmpty
         ? '${type.toLowerCase()}-$gameType-0'
         : (type == 'SEAL_WARN'
@@ -3066,6 +3077,16 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       );
     }
     if (!added) return false;
+    if (message.type == ChatMessageType.system &&
+        (message.content.contains('封盘线') ||
+            message.content.contains('停止战斗')) &&
+        _sealLineWaitsForSeal(gameId, message.issueNo ?? '')) {
+      ChatDiag.event('seal-hold', {
+        'game': gameId,
+        'issue': message.issueNo ?? '',
+      });
+      return true;
+    }
     // 开奖先立刻上屏，HTTP 缺口回补放到后台，避免等 reconcile 造成「开奖结果」晚闪/跳一下。
     if (!_chatPushController.isClosed) {
       _chatPushController.add(LotteryChatPush(gameId: gameId, message: message));
@@ -3094,7 +3115,131 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
   // ── ticker / recovery ──
 
   bool _gameNeedsRecovery(String gameId) {
+    final open = _openGameId;
+    if (open != null && open.isNotEmpty && gameId != open) return false;
     return _engine.needsDrawRecovery(gameId, ServerClock.now());
+  }
+
+  /// 顶栏已经封盘或开奖中，聊天还没有这一期的固定文案时补上。号码仍只来自期态或开奖帧。
+  void _ensureLiveCeremony(String gameId) {
+    if (gameId.isEmpty || !mounted) return;
+    if (_chatBootstrapping.contains(gameId)) return;
+    final game = displayGameFor(gameId);
+    if (game == null) return;
+    final issue = game.currentIssue.trim();
+    if (issue.isEmpty || !_isRecentIssue(gameId, issue)) return;
+    final now = ServerClock.now();
+    final phase = LotteryPeriodHelper.phaseOf(game, now);
+    final sealLeft = LotteryPeriodHelper.sealRemainSeconds(game, now);
+    final issueKey = issueCompareKey(issue);
+    if (phase == LotteryDisplayPhase.betting &&
+        sealLeft > 0 &&
+        sealLeft <= LotteryPeriodRules.sealWarnSeconds) {
+      _onceCeremony(gameId, issueKey, 'warn', () {
+        _pushLocalSealWarn(gameId, issue);
+      });
+      return;
+    }
+    if (phase == LotteryDisplayPhase.sealed ||
+        phase == LotteryDisplayPhase.closed) {
+      _onceCeremony(gameId, issueKey, 'warn', () {
+        _pushLocalSealWarn(gameId, issue);
+      });
+      if (_pushLocalSealLine(gameId, issue)) {
+        _ceremonyOnce.add('$gameId|$issueKey|line');
+      }
+      _onceCeremony(gameId, issueKey, 'pull', () {
+        _scheduleMissingCheckCardPull(gameId, issue, win: false);
+      });
+      return;
+    }
+    if (phase == LotteryDisplayPhase.drawing) {
+      // 缺号时当前期号可能已经滚到下一期，封盘线要写在真正开奖的那一期上。
+      final missed = LotteryPeriodHelper.missedDrawIssue(game, now);
+      final drawIssue = (missed != null && missed.isNotEmpty) ? missed : issue;
+      final drawKey = issueCompareKey(drawIssue);
+      if (_pushLocalSealLine(gameId, drawIssue)) {
+        _ceremonyOnce.add('$gameId|$drawKey|line');
+      }
+      _onceCeremony(gameId, drawKey, 'pull-win', () {
+        _scheduleMissingCheckCardPull(gameId, drawIssue, win: true);
+      });
+    }
+  }
+
+  void _onceCeremony(String gameId, int issueKey, String kind, void Function() run) {
+    if (issueKey <= 0) return;
+    if (!_ceremonyOnce.add('$gameId|$issueKey|$kind')) return;
+    run();
+  }
+
+  /// 这一期倒计时还在走，封盘线先不落屏。
+  bool _sealLineWaitsForSeal(String gameId, String issue) {
+    final trimmed = issue.trim();
+    if (trimmed.isEmpty) return false;
+    final game = displayGameFor(gameId);
+    if (game == null || game.currentIssue.trim().isEmpty) return false;
+    final cmp = compareIssueNo(trimmed, game.currentIssue);
+    if (cmp > 0) return true;
+    if (cmp < 0) return false;
+    final now = ServerClock.now();
+    return LotteryPeriodHelper.phaseOf(game, now) == LotteryDisplayPhase.betting &&
+        LotteryPeriodHelper.bettingCountdownSeconds(game, now) > 0;
+  }
+
+  void _pushLocalSealWarn(String gameId, String issue) {
+    ChatDiag.event('seal-warn', {'game': gameId, 'issue': issue});
+    final message = ChatMessageModel(
+      id: sealWarnChatMessageId(gameId, issue),
+      sender: '机器人',
+      content: freezeSealWarnContent('注意：距离封盘时间还有10秒，封盘之后将不能再投注！'),
+      time: _nowTime(),
+      type: ChatMessageType.system,
+      isAdmin: true,
+      issueNo: issue,
+    );
+    final added = _pushChatOnce(
+      sealWarnChatMessageId(gameId, issue),
+      gameId,
+      message,
+    );
+    if (!added && !_chatPushController.isClosed) {
+      _chatPushController.add(
+        LotteryChatPush(gameId: gameId, message: message),
+      );
+    }
+  }
+
+  bool _pushLocalSealLine(String gameId, String issue) {
+    if (_ceremonyOnce.contains('$gameId|${issueCompareKey(issue)}|line')) {
+      return true;
+    }
+    if (_sealLineWaitsForSeal(gameId, issue)) {
+      ChatDiag.event('seal-line-skip', {'game': gameId, 'issue': issue});
+      return false;
+    }
+    ChatDiag.event('seal-line', {'game': gameId, 'issue': issue});
+    final message = ChatMessageModel(
+      id: sealedChatMessageId(gameId, issue),
+      sender: '机器人',
+      content: '======封盘线======\n======停止战斗======',
+      time: _nowTime(),
+      type: ChatMessageType.system,
+      isAdmin: true,
+      issueNo: issue,
+    );
+    final added = _pushChatOnce(
+      sealedChatMessageId(gameId, issue),
+      gameId,
+      message,
+    );
+    // 缓冲区里已经有这条线，但上次快照把它盖掉了。再送一次，页面按原相位插回去。
+    if (!added && !_chatPushController.isClosed) {
+      _chatPushController.add(
+        LotteryChatPush(gameId: gameId, message: message),
+      );
+    }
+    return true;
   }
 
   void _scheduleServerSync() {
@@ -3167,20 +3312,18 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
       }
 
       final now = ServerClock.now();
-      if (_uiInteractionPause > 0) {
-        // 房间里：秒针照走（换期帧丢了要靠它拉回），但只在期号/开奖中真的变了才重发 games，
-        // 否则每秒整表重建会拖慢聊天和下注页。倒计时靠 uiTick 现算。
-        final before = _phaseKey(now);
-        final result = _engine.onSecondTick(now);
-        for (final draw in result.draws) {
-          _pushDrawChat(draw.gameId, draw.issue, draw.ranks);
-        }
-        if (result.draws.isNotEmpty || _phaseKey(now) != before) {
-          _publishGames();
-        }
-        _bumpUiTick();
-      } else {
-        _applySecondTickResult(_engine.onSecondTick(now));
+      // 大厅和聊天同一条秒针：倒计时只 bump uiTick。countdownSeconds 进 == 后，
+      // 每秒 _publishGames 会让大厅整表通知两次。
+      final before = _phaseKey(now);
+      final result = _engine.onSecondTick(now);
+      _applySecondTickResult(
+        result,
+        publishGames:
+            result.draws.isNotEmpty || _phaseKey(now) != before,
+      );
+      final open = _openGameId;
+      if (open != null && open.isNotEmpty) {
+        _ensureLiveCeremony(open);
       }
       // 人在下注页时倒计时照走。开奖补拉和秒针拆开，换期帧丢掉也不能停。
       _syncDrawingWatchdog();
@@ -3227,6 +3370,7 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
   void dispose() {
     ShieldGate.removePortListener(_onShieldPortChanged);
     _wsDisposed = true;
+    _openGameId = null;
     _wsConnectGen++;
     _showQuickPoll?.cancel();
     _showQuickPoll = null;
@@ -3286,6 +3430,7 @@ class RoomLotteryLiveNotifier extends StateNotifier<RoomLotteryLiveState> {
     unawaited(_chatPushController.close());
     unawaited(_chatResyncController.close());
     unawaited(_csPushController.close());
+    unawaited(_dashSnapController.close());
     super.dispose();
   }
 }

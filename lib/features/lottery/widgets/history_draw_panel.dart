@@ -139,7 +139,7 @@ class HistoryDrawPanel extends StatelessWidget {
     this.gameId,
   });
 
-  static const int pageSize = 20;
+  static const int pageSize = 12;
   static const int maxCachedRows = 300;
   @Deprecated('Use pageSize')
   static const int maxRows = pageSize;

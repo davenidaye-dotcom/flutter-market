@@ -25,6 +25,7 @@
 <body>
   <div id="captcha-element"></div>
   <button id="button" type="button" tabindex="-1" aria-hidden="true"></button>
+  <!-- captcha-sdk -->
   <script>
     function report(payload) {
       if (!window.AliyunCaptchaBridge) return;
@@ -67,6 +68,16 @@
       }
       return false;
     }
+    function clearStage() {
+      var children = Array.prototype.slice.call(document.body.children);
+      for (var i = 0; i < children.length; i++) {
+        var id = children[i].id;
+        if (id === "captcha-element" || id === "button") continue;
+        children[i].parentNode.removeChild(children[i]);
+      }
+      var el = document.getElementById("captcha-element");
+      if (el) el.innerHTML = "";
+    }
     function ensureInit() {
       if (window.captcha || inited) return;
       if (!sdkReady || typeof window.initAliyunCaptcha !== "function") return;
@@ -96,6 +107,7 @@
           }
         });
       } catch (e) {
+        inited = false;
         report({ ok: false, closed: true, msg: "安全验证加载失败" });
       }
     }
@@ -105,27 +117,42 @@
         showOnce();
         return;
       }
+      if (!sdkReady || typeof window.initAliyunCaptcha !== "function") {
+        report({ ok: false, closed: true, msg: "安全验证加载失败" });
+        return;
+      }
       ensureInit();
     }
-    window.openByJs = openByJs;
-    function loadSdk() {
-      var script = document.createElement("script");
-      script.src = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
-      script.onload = function () {
-        sdkReady = true;
-        if (openRequested) ensureInit();
-      };
-      script.onerror = function () {
-        report({ ok: false, closed: true, msg: "安全验证加载失败" });
-      };
-      document.head.appendChild(script);
+    function resetCaptcha() {
+      opened = false;
+      openRequested = false;
+      inited = false;
+      window.captcha = null;
+      clearStage();
+      if (!sdkReady || typeof window.initAliyunCaptcha !== "function") {
+        report({ ok: false, reset: false });
+        return;
+      }
+      try {
+        ensureInit();
+      } catch (e) {
+        inited = false;
+        report({ ok: false, reset: false });
+      }
     }
+    window.openByJs = openByJs;
+    window.resetCaptcha = resetCaptcha;
     function boot() {
       if (!window.AliyunCaptchaBridge) {
         setTimeout(boot, 50);
         return;
       }
-      loadSdk();
+      if (typeof window.initAliyunCaptcha !== "function") {
+        report({ ok: false, closed: true, msg: "安全验证加载失败" });
+        return;
+      }
+      sdkReady = true;
+      report({ ok: false, sdk: true });
     }
     boot();
   </script>

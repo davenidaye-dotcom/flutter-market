@@ -30,7 +30,7 @@ class ApiException implements Exception {
     final status = error.response?.statusCode;
     if (status == 502 || status == 503 || status == 504) {
       return ApiException(
-        message: '系统维护中',
+        message: '服务暂不可用',
         code: status,
         bizCode: 'INTERNAL',
         isNetwork: true,
@@ -59,7 +59,7 @@ class ApiException implements Exception {
         error.type == DioExceptionType.receiveTimeout ||
         error.type == DioExceptionType.connectionError) {
       return const ApiException(
-        message: '系统维护中',
+        message: '网络超时',
         bizCode: 'TIMEOUT',
         isNetwork: true,
       );

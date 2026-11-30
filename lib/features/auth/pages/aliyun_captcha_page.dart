@@ -4,13 +4,15 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+
+import '../aliyun_captcha_script.dart';
 
 /// 登录和注册共用的阿里云验证。通过返回 captchaVerifyParam，取消返回 null。
 ///
-/// 网页只加载阿里的 JS。点登录或注册后铺满屏幕，再由代码点一次开始按钮。
-/// 暗色遮罩和验证内容都由阿里的 popup 绘制。
+/// 脚本来自安装包或本地磁盘，网页不再访问验证 CDN。
+/// 点登录或注册后铺满屏幕，再由代码点一次开始按钮。
+/// 用完留着这一页，清掉拼图后重新 init。init 失败才用内存里的网页重载。
 class AliyunCaptchaPage extends StatefulWidget {
   const AliyunCaptchaPage({super.key});
 
@@ -18,17 +20,27 @@ class AliyunCaptchaPage extends StatefulWidget {
   static Completer<String?>? _wait;
   static WebViewController? _controller;
   static Timer? _showTimer;
+  static Future<void>? _loading;
+  static Future<void>? _settle;
+  static Completer<void>? _readyWait;
+  static String? _loadedScript;
   static var _session = 0;
   static var _showGen = 0;
   static var _loadGen = 0;
+  static var _resetGen = 0;
   static var _visible = false;
   static var _shown = false;
+  static var _ready = false;
+  static var _resetting = false;
+  static var _needReload = false;
+  static var _scriptMissing = false;
   static String? _notice;
-  static String? _loadError;
 
   static final Set<Factory<OneSequenceGestureRecognizer>> _gestures = {
     Factory<OneSequenceGestureRecognizer>(() => EagerGestureRecognizer()),
   };
+
+  static const _pageBase = 'https://o.alicdn.com/';
 
   static String? takeNotice() {
     final value = _notice;
@@ -36,7 +48,7 @@ class AliyunCaptchaPage extends StatefulWidget {
     return value;
   }
 
-  /// 登录页打开时把脚本放到屏幕外，点登录时再铺到屏幕上。
+  /// 登录页打开时把网页放到屏幕外。脚本已经在本地，这里只做解析。
   static void prewarm(BuildContext context) {
     final current = _entry;
     if (current != null && current.mounted) return;
@@ -60,14 +72,23 @@ class AliyunCaptchaPage extends StatefulWidget {
     _showTimer?.cancel();
     _showTimer = null;
     _showGen++;
+    _loadGen++;
+    _resetGen++;
     _entry = null;
     _wait = null;
-    _session++;
     _controller = null;
+    _loadedScript = null;
+    _loading = null;
+    _settle = null;
+    _readyWait = null;
     _visible = false;
     _shown = false;
-    _loadError = null;
+    _ready = false;
+    _resetting = false;
+    _needReload = false;
+    _scriptMissing = false;
     _notice = null;
+    AliyunCaptchaScript.releasePage();
     if (entry != null) {
       try {
         entry.remove();
@@ -80,28 +101,25 @@ class AliyunCaptchaPage extends StatefulWidget {
     prewarm(context);
     final entry = _entry;
     if (entry == null || !entry.mounted) return _openDialog(context);
+    if (_scriptMissing) {
+      _scriptMissing = false;
+      _needReload = false;
+      _controller = null;
+    }
+    if (_controller == null) _ensureController();
     if (_wait != null && !_wait!.isCompleted) {
       _notice = '已取消安全验证';
       _finish(null);
     }
-    if (_loadError != null) {
-      _loadError = null;
-      _session++;
-      _controller = null;
-      _shown = false;
-      _ensureController();
-    }
-    _visible = true;
     _notice = null;
+    _visible = false;
+    _shown = false;
+    entry.markNeedsBuild();
     final wait = Completer<String?>();
     _wait = wait;
-    entry.markNeedsBuild();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future<void>.delayed(const Duration(milliseconds: 60), () {
-        if (!identical(_wait, wait) || !_visible) return;
-        _armShow();
-      });
-    });
+    final gen = ++_showGen;
+    _armTimer(gen);
+    unawaited(_prepareAndShow(wait, gen));
     return wait.future;
   }
 
@@ -115,15 +133,40 @@ class AliyunCaptchaPage extends StatefulWidget {
     );
   }
 
-  static void _armShow() {
-    final gen = ++_showGen;
-    _shown = false;
+  static void _armTimer(int gen) {
     _showTimer?.cancel();
-    _pokeShow(gen);
     _showTimer = Timer(const Duration(seconds: 8), () {
-      if (gen != _showGen || !_visible || _shown) return;
+      if (gen != _showGen || _shown) return;
+      final wait = _wait;
+      if (wait == null || wait.isCompleted) return;
       _notice = '安全验证加载失败';
+      _visible = true;
       _finish(null);
+    });
+  }
+
+  static Future<void> _prepareAndShow(Completer<String?> wait, int gen) async {
+    final settle = _settle;
+    if (settle != null) await settle;
+    if (!identical(_wait, wait)) return;
+    final loading = _loading;
+    if (loading != null) await loading;
+    if (!identical(_wait, wait)) return;
+    if (_needReload && _loadedScript != null) await _reloadMemory();
+    if (!identical(_wait, wait)) return;
+    if (_scriptMissing || _controller == null || _loadedScript == null) {
+      _notice = '安全验证加载失败';
+      _visible = true;
+      _finish(null);
+      return;
+    }
+    _visible = true;
+    _entry?.markNeedsBuild();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      Future<void>.delayed(const Duration(milliseconds: 60), () {
+        if (!identical(_wait, wait) || !_visible || gen != _showGen) return;
+        _pokeShow(gen);
+      });
     });
   }
 
@@ -132,12 +175,15 @@ class AliyunCaptchaPage extends StatefulWidget {
     final controller = _controller;
     if (controller == null) return;
     unawaited(
-      controller.runJavaScript('window.openByJs && window.openByJs()').catchError((Object _) {}),
+      controller
+          .runJavaScript('window.openByJs && window.openByJs()')
+          .catchError((Object _) {}),
     );
   }
 
   static void _ensureController() {
     if (_controller != null) return;
+    _session++;
     final session = _session;
     final controller = WebViewController();
     _controller = controller;
@@ -147,7 +193,9 @@ class AliyunCaptchaPage extends StatefulWidget {
       ..addJavaScriptChannel(
         'AliyunCaptchaBridge',
         onMessageReceived: (message) {
-          if (session != _session || !identical(_controller, controller)) return;
+          if (session != _session || !identical(_controller, controller)) {
+            return;
+          }
           _onWarm(message.message);
         },
       )
@@ -155,23 +203,61 @@ class AliyunCaptchaPage extends StatefulWidget {
         NavigationDelegate(
           onWebResourceError: (error) {
             if (error.isForMainFrame != true) return;
-            _loadError = '安全验证加载失败';
+            _needReload = true;
             if (!_visible) return;
-            _notice = _loadError;
+            _notice = '安全验证加载失败';
             _finish(null);
           },
         ),
       );
-    unawaited(_load(controller));
+    _loading = _load(controller);
+    _entry?.markNeedsBuild();
   }
 
   static Future<void> _load(WebViewController controller) async {
     final gen = ++_loadGen;
-    final html = await rootBundle.loadString('assets/captcha/aliyun_captcha.html');
-    if (gen != _loadGen || !identical(_controller, controller)) return;
-    await controller.loadHtmlString(html, baseUrl: 'https://o.alicdn.com/');
-    if (gen != _loadGen || !identical(_controller, controller) || !_visible) return;
+    try {
+      final script = await AliyunCaptchaScript.ensure();
+      if (gen != _loadGen || !identical(_controller, controller)) return;
+      AliyunCaptchaScript.holdPage();
+      _loadedScript = script;
+      final html = await AliyunCaptchaScript.compose(script);
+      if (gen != _loadGen || !identical(_controller, controller)) return;
+      await controller.loadHtmlString(html, baseUrl: _pageBase);
+    } catch (_) {
+      if (gen != _loadGen || !identical(_controller, controller)) return;
+      _scriptMissing = true;
+      return;
+    }
+    if (gen != _loadGen || !identical(_controller, controller) || !_visible) {
+      return;
+    }
     _pokeShow(_showGen);
+  }
+
+  static Future<void> _reloadMemory() async {
+    final controller = _controller;
+    final script = _loadedScript;
+    _needReload = false;
+    _ready = false;
+    _resetGen++;
+    _resetting = false;
+    if (controller == null || script == null) {
+      _controller = null;
+      _ensureController();
+      final loading = _loading;
+      if (loading != null) await loading;
+      return;
+    }
+    final gen = ++_loadGen;
+    try {
+      final html = await AliyunCaptchaScript.compose(script);
+      if (gen != _loadGen || !identical(_controller, controller)) return;
+      await controller.loadHtmlString(html, baseUrl: _pageBase);
+    } catch (_) {
+      if (gen != _loadGen || !identical(_controller, controller)) return;
+      _scriptMissing = true;
+    }
   }
 
   static void _onWarm(String raw) {
@@ -182,14 +268,34 @@ class AliyunCaptchaPage extends StatefulWidget {
       return;
     }
     if (decoded is! Map) return;
-    if (decoded['shown'] == true) {
+    if (decoded['shown'] == true && _visible && !_resetting) {
       _shown = true;
       _showTimer?.cancel();
     }
+    if (decoded['ready'] == true) {
+      _ready = true;
+      _needReload = false;
+      _signalReadyWait();
+      if (_visible && !_shown) _pokeShow(_showGen);
+    }
+    if (decoded['reset'] == false) {
+      _needReload = true;
+      _ready = false;
+      _signalReadyWait();
+      return;
+    }
     if (decoded['closed'] == true) {
       final msg = decoded['msg']?.toString();
+      if (_resetting) {
+        if (msg != null && msg.isNotEmpty) {
+          _needReload = true;
+          _ready = false;
+          _signalReadyWait();
+        }
+        return;
+      }
       if (!_visible) {
-        if (msg != null && msg.isNotEmpty) _loadError = msg;
+        if (msg != null && msg.isNotEmpty) _needReload = true;
         return;
       }
       _notice = (msg != null && msg.isNotEmpty) ? msg : '已取消安全验证';
@@ -205,23 +311,52 @@ class AliyunCaptchaPage extends StatefulWidget {
     }
   }
 
+  static void _signalReadyWait() {
+    final ready = _readyWait;
+    if (ready != null && !ready.isCompleted) ready.complete();
+  }
+
   static void _finish(String? value) {
-    if (!_visible) return;
+    final wait = _wait;
+    if (!_visible && (wait == null || wait.isCompleted)) return;
     _showTimer?.cancel();
     _showGen++;
     _visible = false;
     _shown = false;
-    final wait = _wait;
+    _ready = false;
     _wait = null;
-    // 滑过一次的验证不能再拖。丢掉这一页，下一回用新的。
-    _session++;
-    _controller = null;
     _entry?.markNeedsBuild();
     if (wait != null && !wait.isCompleted) wait.complete(value);
-    final entry = _entry;
-    if (entry != null && entry.mounted) {
-      _ensureController();
-      entry.markNeedsBuild();
+    _settle = _resetHidden();
+  }
+
+  static Future<void> _resetHidden() async {
+    final controller = _controller;
+    if (controller == null || _needReload || _scriptMissing) return;
+    final gen = ++_resetGen;
+    _resetting = true;
+    _ready = false;
+    final ready = Completer<void>();
+    _readyWait = ready;
+    var failed = false;
+    try {
+      await controller.runJavaScript(
+        'window.resetCaptcha && window.resetCaptcha()',
+      );
+      await ready.future.timeout(const Duration(seconds: 2));
+    } on TimeoutException {
+      // 两秒内没有新实例，交给内存里的网页重载。
+    } catch (_) {
+      failed = true;
+    } finally {
+      if (gen == _resetGen) {
+        _resetting = false;
+        if (identical(_readyWait, ready)) {
+          if (!ready.isCompleted) ready.complete();
+          _readyWait = null;
+        }
+        if (failed || !_ready) _needReload = true;
+      }
     }
   }
 
@@ -268,11 +403,22 @@ class _AliyunCaptchaPageState extends State<AliyunCaptchaPage> {
   }
 
   Future<void> _load() async {
-    final html = await rootBundle.loadString('assets/captcha/aliyun_captcha.html');
-    if (!mounted || _finished) return;
-    await _controller.loadHtmlString(html, baseUrl: 'https://o.alicdn.com/');
-    if (!mounted || _finished) return;
-    await _controller.runJavaScript('window.openByJs && window.openByJs()');
+    try {
+      final script = await AliyunCaptchaScript.ensure();
+      final html = await AliyunCaptchaScript.compose(script);
+      if (!mounted || _finished) return;
+      await _controller.loadHtmlString(
+        html,
+        baseUrl: AliyunCaptchaPage._pageBase,
+      );
+      if (!mounted || _finished) return;
+      await _controller.runJavaScript('window.openByJs && window.openByJs()');
+    } catch (_) {
+      if (!mounted || _finished) return;
+      AliyunCaptchaPage._notice = '安全验证加载失败';
+      _finished = true;
+      Navigator.of(context).pop();
+    }
   }
 
   void _onBridge(String raw) {
@@ -286,7 +432,9 @@ class _AliyunCaptchaPageState extends State<AliyunCaptchaPage> {
     if (decoded is! Map) return;
     if (decoded['closed'] == true) {
       final msg = decoded['msg']?.toString();
-      AliyunCaptchaPage._notice = (msg != null && msg.isNotEmpty) ? msg : '已取消安全验证';
+      AliyunCaptchaPage._notice = (msg != null && msg.isNotEmpty)
+          ? msg
+          : '已取消安全验证';
       _finished = true;
       Navigator.of(context).pop();
       return;

@@ -23,20 +23,7 @@ List<ChatMessageModel> buildChatTimeline(
       deduped[key] = m;
     }
   }
-  final list = deduped.values.toList()
-    ..sort((a, b) {
-      final byIssue = _compareMessagesByIssue(a, b);
-      if (byIssue != 0) return byIssue;
-      final byPhase = _phaseOrder(a).compareTo(_phaseOrder(b));
-      if (byPhase != 0) return byPhase;
-      if (a.seq > 0 && b.seq > 0) {
-        final bySeq = a.seq.compareTo(b.seq);
-        if (bySeq != 0) return bySeq;
-        final byPair = a.pair.compareTo(b.pair);
-        if (byPair != 0) return byPair;
-      }
-      return _stableTieBreak(a, b);
-    });
+  final list = deduped.values.toList()..sort(compareTimelineOrder);
   return list;
 }
 
@@ -172,6 +159,40 @@ int _stableTieBreak(ChatMessageModel a, ChatMessageModel b) {
   final bt = _timeSortKey(b.time);
   if (at != bt) return at.compareTo(bt);
   return a.id.compareTo(b.id);
+}
+
+/// 与 [buildChatTimeline] 同一套次序。负数表示 [a] 更早。
+int compareTimelineOrder(ChatMessageModel a, ChatMessageModel b) {
+  final byIssue = _compareMessagesByIssue(a, b);
+  if (byIssue != 0) return byIssue;
+  final byPhase = _phaseOrder(a).compareTo(_phaseOrder(b));
+  if (byPhase != 0) return byPhase;
+  if (a.seq > 0 && b.seq > 0) {
+    final bySeq = a.seq.compareTo(b.seq);
+    if (bySeq != 0) return bySeq;
+    final byPair = a.pair.compareTo(b.pair);
+    if (byPair != 0) return byPair;
+  }
+  return _stableTieBreak(a, b);
+}
+
+/// 只在队尾这段里找插入点。更早的历史返回 null，留给整表排序。
+int? timelineNearTailIndex(
+  List<ChatMessageModel> timeline,
+  ChatMessageModel incoming,
+) {
+  if (timeline.isEmpty) return 0;
+  const window = 48;
+  final start = timeline.length > window ? timeline.length - window : 0;
+  var i = timeline.length;
+  while (i > start) {
+    if (compareTimelineOrder(incoming, timeline[i - 1]) >= 0) return i;
+    i--;
+  }
+  if (start == 0 && compareTimelineOrder(incoming, timeline.first) < 0) {
+    return 0;
+  }
+  return null;
 }
 
 /// 下注原文和回执若已经排在时间线末尾，可以直接接上，不必重排 15 期。

@@ -455,7 +455,7 @@ class _FlyHubPageState extends ConsumerState<FlyHubPage> {
         _actionTile(
           icon: _bound ? Icons.link_off : Icons.link,
           color: _bound ? const Color(0xFFFF6B6B) : const Color(0xFF5B8DEF),
-          label: _bound ? '解除绑定' : '绑定代理会员',
+          label: _bound ? '解除绑定' : '绑定会员',
           onTap: _bound ? _unbind : _openBind,
         ),
       ],

@@ -1,7 +1,9 @@
 import '../../../data/models/chat_message_model.dart';
+import '../../../data/models/check_card_model.dart';
 import '../utils/chat_timeline.dart';
 
-/// isolate 入口：从 JSON map 列表构建聊天时间线
+/// isolate 入口：从 JSON map 列表构建聊天时间线。
+/// 结果直接给界面用，调用方不再排第二遍。
 List<Map<String, dynamic>> buildTimelinePayload(Map<String, dynamic> raw) {
   final gameId = raw['gameId']?.toString() ?? '';
   final items = raw['messages'];
@@ -9,7 +11,7 @@ List<Map<String, dynamic>> buildTimelinePayload(Map<String, dynamic> raw) {
   if (items is List) {
     for (final json in items) {
       if (json is! Map) continue;
-      final m = _messageFromJson(Map<String, dynamic>.from(json));
+      final m = messageFromTimelineJson(Map<String, dynamic>.from(json));
       if (m != null) messages.add(m);
     }
   }
@@ -18,13 +20,10 @@ List<Map<String, dynamic>> buildTimelinePayload(Map<String, dynamic> raw) {
     gameId: gameId,
     syntheticSeals: true,
   );
-  return timeline.map(_messageToJson).toList(growable: false);
+  return timeline.map(timelineMessageToJson).toList(growable: false);
 }
 
-ChatMessageModel? messageFromTimelineJson(Map<String, dynamic> json) =>
-    _messageFromJson(json);
-
-Map<String, dynamic> _messageToJson(ChatMessageModel message) => {
+Map<String, dynamic> timelineMessageToJson(ChatMessageModel message) => {
       'id': message.id,
       'sender': message.sender,
       'content': message.content,
@@ -38,9 +37,10 @@ Map<String, dynamic> _messageToJson(ChatMessageModel message) => {
       if (message.accountId != null) 'accountId': message.accountId,
       if (message.seq > 0) 'seq': message.seq,
       if (message.pair > 0) 'pair': message.pair,
+      if (message.checkCard != null) 'chk': message.checkCard!.toJson(),
     };
 
-ChatMessageModel? _messageFromJson(Map<String, dynamic> json) {
+ChatMessageModel? messageFromTimelineJson(Map<String, dynamic> json) {
   final id = json['id']?.toString();
   if (id == null || id.isEmpty) return null;
   final typeName = json['type']?.toString() ?? 'text';
@@ -59,9 +59,7 @@ ChatMessageModel? _messageFromJson(Map<String, dynamic> json) {
   final accountId = json['accountId']?.toString().trim();
   return ChatMessageModel(
     id: id,
-    sender: json['sender']?.toString() == '管理员'
-        ? '机器人'
-        : (json['sender']?.toString() ?? '机器人'),
+    sender: json['sender']?.toString() ?? '',
     content: json['content']?.toString() ?? '',
     time: json['time']?.toString() ?? '',
     type: type,
@@ -73,5 +71,6 @@ ChatMessageModel? _messageFromJson(Map<String, dynamic> json) {
     accountId: (accountId == null || accountId.isEmpty) ? null : accountId,
     seq: int.tryParse('${json['seq']}') ?? 0,
     pair: int.tryParse('${json['pair']}') ?? 0,
+    checkCard: CheckCardData.fromJson(json['chk']),
   );
 }

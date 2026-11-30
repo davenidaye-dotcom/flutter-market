@@ -39,7 +39,7 @@ class _RoomShellPageState extends ConsumerState<RoomShellPage> {
   @override
   void initState() {
     super.initState();
-    // 进房拉彩种列表，并预拉每个彩种最近 15 期开奖/聊天，避免第一次点进彩种只有本地封盘。
+    // 进房拉彩种列表。开奖历史和聊天首页等点开彩种再拉。
     Future.microtask(() async {
       unawaited(BgmPrompt.refreshPlayer());
       final live = ref.read(roomLotteryLiveProvider(widget.roomId).notifier);

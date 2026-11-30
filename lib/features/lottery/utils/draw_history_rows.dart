@@ -155,6 +155,12 @@ String drawChatMessageId(String gameId, String issue) {
   return 'draw-$gameId-${issueCompareKey(issue)}';
 }
 
+/// 「还有 N 秒」只作一次性提示，定格 10 秒，不跟着倒计时改字。
+String freezeSealWarnContent(String content) {
+  if (!RegExp(r'距离封盘时间还有\d+秒').hasMatch(content)) return content;
+  return '注意：距离封盘时间还有10秒，封盘之后将不能再投注！';
+}
+
 String sealWarnChatMessageId(String gameId, String issue) {
   return 'seal-warn-$gameId-${issueCompareKey(issue)}';
 }
@@ -213,7 +219,7 @@ ChatMessageModel normalizeStoredChatMessage(
       sender: (message.sender.isEmpty || message.sender == '管理员')
           ? '机器人'
           : message.sender,
-      content: message.content,
+      content: isLine ? message.content : freezeSealWarnContent(message.content),
       time: message.time,
       type: ChatMessageType.system,
       isAdmin: true,

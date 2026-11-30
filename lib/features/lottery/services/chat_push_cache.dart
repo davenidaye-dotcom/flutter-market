@@ -11,7 +11,7 @@ import '../utils/check_card_format.dart';
 import '../utils/bet_repeat_helper.dart';
 import '../utils/draw_history_rows.dart';
 import '../widgets/history_draw_panel.dart';
-import 'chat_timeline_codec.dart';
+import 'chat_timeline_sorter.dart';
 import 'chat_cache_store.dart';
 import 'chat_push_codec.dart';
 
@@ -61,9 +61,11 @@ class ChatPushCache {
 
   static final ChatPushCache instance = ChatPushCache._();
 
-  /// 聊天历史按期数（与后端 CHAT_HISTORY_ISSUE_COUNT 对齐，只用于请求窗口）。
+  /// 本地按期数保留窗口（与后端 CHAT_HISTORY_ISSUE_COUNT 对齐）。首页 HTTP 只拉近 2 期。
   static const chatHistoryIssueLimit = 10;
-  /// 进房预拉、开奖历史表：每彩种向服务器要的最新开奖条数。
+  /// 打开聊天首页物化的期数。更早的靠上拉。
+  static const chatHistoryFirstIssues = 2;
+  /// 开奖历史表首页条数由面板 pageSize 决定；这里只作保留窗口。
   static const drawHistoryLimit = chatHistoryIssueLimit;
   static const serverDrawLimit = drawHistoryLimit;
 
@@ -89,6 +91,8 @@ class ChatPushCache {
   final Map<String, Set<String>> _evictedPending = {};
   /// roomId:gameId → 变更计数，供页面做廉价签名。
   final Map<String, int> _versions = {};
+  /// 整表失效计数。队尾追加不递增，避免页面反复整表重排。
+  final Map<String, int> _structureVersions = {};
   final Map<String, List<HistoryDrawRow>> _historyRowsCache = {};
   int _persistSuspendCount = 0;
 
@@ -173,6 +177,7 @@ class ChatPushCache {
     required String dedupeKey,
     required String gameId,
     required ChatMessageModel message,
+    bool touchTimeline = true,
   }) {
     final normalized = normalizeStoredChatMessage(message, gameId: gameId);
     final logicalKey = _logicalDedupeKey(gameId, normalized) ??
@@ -194,13 +199,13 @@ class ChatPushCache {
     if (keys.contains(logicalKey)) {
       if (normalized.type == ChatMessageType.resultCard &&
           _fillDrawRanksIfMissing(roomId, logicalKey, normalized)) {
-        _invalidateGameCache(roomId, gameId);
+        if (touchTimeline) _invalidateGameCache(roomId, gameId);
         _schedulePersist(roomId);
         return true;
       }
       if (_isSealDedupeKey(logicalKey) &&
           _replaceStoredContent(roomId, logicalKey, normalized)) {
-        _invalidateGameCache(roomId, gameId);
+        if (touchTimeline) _invalidateGameCache(roomId, gameId);
         _schedulePersist(roomId);
         return true;
       }
@@ -208,7 +213,7 @@ class ChatPushCache {
               normalized.type == ChatMessageType.betListCheck ||
               normalized.type == ChatMessageType.winCheck) &&
           _replaceIfRicher(roomId, logicalKey, normalized)) {
-        _invalidateGameCache(roomId, gameId);
+        if (touchTimeline) _invalidateGameCache(roomId, gameId);
         _schedulePersist(roomId);
         return true;
       }
@@ -229,10 +234,13 @@ class ChatPushCache {
     if (!_isWindowed(normalized)) {
       _trimIssueWindow(roomId, gameId);
     }
-    if (_appendTimelineTail(roomId, gameId, normalized)) {
-      _bumpVersion(roomId, gameId);
-    } else {
-      _invalidateGameCache(roomId, gameId);
+    if (touchTimeline) {
+      if (_appendTimelineTail(roomId, gameId, normalized) ||
+          _insertTimelineNearTail(roomId, gameId, normalized)) {
+        _bumpVersion(roomId, gameId);
+      } else {
+        _invalidateGameCache(roomId, gameId);
+      }
     }
     _schedulePersist(roomId);
     return true;
@@ -365,19 +373,54 @@ class ChatPushCache {
       queue.addFirst(e);
     }
     buffer.insertAll(0, accepted.reversed);
+    final absorbed = <ChatMessageModel>[
+      for (final entry in accepted) entry.push.message,
+    ];
     for (final card in cards.reversed) {
-      pushOnce(
+      final stored = pushOnce(
         roomId: roomId,
         dedupeKey: card.id,
         gameId: gameId,
         message: card,
+        touchTimeline: false,
       );
+      if (stored) absorbed.add(card);
     }
-    if (accepted.isNotEmpty) {
-      _invalidateGameCache(roomId, gameId);
+    if (absorbed.isNotEmpty) {
+      _absorbIntoTimeline(roomId, gameId, absorbed);
       _schedulePersist(roomId);
     }
     return accepted.length;
+  }
+
+  /// 历史页并进已排好的时间线。有缓存就地排一次，不再逐条把整表作废。
+  void _absorbIntoTimeline(
+    String roomId,
+    String gameId,
+    List<ChatMessageModel> incoming,
+  ) {
+    final key = '$roomId:$gameId:syn=true';
+    final entry = _timelineCache[key];
+    if (entry == null) {
+      _invalidateGameCache(roomId, gameId);
+      return;
+    }
+    final fresh = <ChatMessageModel>[
+      for (final message in incoming)
+        if (!entry.ids.contains(message.id)) message,
+    ];
+    if (fresh.isEmpty) {
+      _bumpVersion(roomId, gameId);
+      return;
+    }
+    final merged = buildChatTimeline(
+      <ChatMessageModel>[...entry.list, ...fresh],
+      gameId: gameId,
+      syntheticSeals: true,
+    );
+    _timelineCache[key] = _TimelineEntry(merged);
+    _timelineCache.remove('$roomId:$gameId:syn=false');
+    _bumpVersion(roomId, gameId);
   }
 
   /// 把 CHECK_SELF（自己的名次/未中奖）并进已有核对卡；卡不存在返回 null（调用方先缓冲）。
@@ -430,6 +473,10 @@ class ChatPushCache {
   /// 该房间彩种的变更计数；任何缓存内容变化都会递增。
   int timelineVersion(String roomId, String gameId) =>
       _versions['$roomId:$gameId'] ?? 0;
+
+  /// 只有整表失效才递增。队尾追加只动 [timelineVersion]，不触发再排一次。
+  int structureVersion(String roomId, String gameId) =>
+      _structureVersions['$roomId:$gameId'] ?? 0;
 
   void _bumpVersion(String roomId, String gameId) {
     final k = '$roomId:$gameId';
@@ -1062,8 +1109,18 @@ class ChatPushCache {
   void _invalidateGameCache(String roomId, String gameId) {
     final prefix = '$roomId:$gameId';
     _versions[prefix] = (_versions[prefix] ?? 0) + 1;
+    _structureVersions[prefix] = (_structureVersions[prefix] ?? 0) + 1;
     _timelineCache.removeWhere((k, _) => k == prefix || k.startsWith('$prefix:'));
     _historyRowsCache.removeWhere((k, _) => k.startsWith('$roomId:$gameId:'));
+  }
+
+  /// 把已经排好的列表放回缓存，之后能接在队尾的下注不再整表失效。
+  void rememberTimeline(
+    String roomId,
+    String gameId,
+    List<ChatMessageModel> timeline,
+  ) {
+    _timelineCache['$roomId:$gameId:syn=true'] = _TimelineEntry(timeline);
   }
 
   /// 新消息能排在当前时间线最后时直接接上（原地 add，不复制整表）。
@@ -1079,6 +1136,23 @@ class ChatPushCache {
     if (entry.ids.contains(message.id)) return true;
     if (!appendsAtTimelineTail(entry.list, message)) return false;
     entry.list.add(message);
+    entry.ids.add(message.id);
+    _timelineCache.remove('$roomId:$gameId:syn=false');
+    return true;
+  }
+
+  /// 封盘、开奖、核对卡多半就在队尾几条里。插进去，不再把整表缓存作废。
+  bool _insertTimelineNearTail(
+    String roomId,
+    String gameId,
+    ChatMessageModel message,
+  ) {
+    final entry = _timelineCache['$roomId:$gameId:syn=true'];
+    if (entry == null) return false;
+    if (entry.ids.contains(message.id)) return true;
+    final index = timelineNearTailIndex(entry.list, message);
+    if (index == null) return false;
+    entry.list.insert(index, message);
     entry.ids.add(message.id);
     _timelineCache.remove('$roomId:$gameId:syn=false');
     return true;
@@ -1161,8 +1235,13 @@ class ChatPushCache {
   }
 
   void _invalidateRoomCache(String roomId) {
-    for (final k in _versions.keys.where((k) => k.startsWith('$roomId:')).toList()) {
+    final keys = <String>{
+      ..._versions.keys,
+      ..._structureVersions.keys,
+    }.where((k) => k.startsWith('$roomId:')).toList();
+    for (final k in keys) {
       _versions[k] = (_versions[k] ?? 0) + 1;
+      _structureVersions[k] = (_structureVersions[k] ?? 0) + 1;
     }
     _timelineCache.removeWhere((k, _) => k.startsWith('$roomId:'));
     _historyRowsCache.removeWhere((k, _) => k.startsWith('$roomId:'));
@@ -1176,6 +1255,17 @@ class ChatPushCache {
   }) {
     _invalidateGameCache(roomId, gameId);
     return timelineForGame(roomId, gameId, syntheticSeals: syntheticSeals);
+  }
+
+  /// 已排好的时间线。缓存失效时返回 null，不在这里重排。
+  List<ChatMessageModel>? peekTimeline(
+    String roomId,
+    String gameId, {
+    bool syntheticSeals = true,
+  }) {
+    final cached = _timelineCache['$roomId:$gameId:syn=$syntheticSeals'];
+    if (cached == null) return null;
+    return cached.snapshot();
   }
 
   /// 封盘 + 开奖合并后的聊天时间线（旧→新）。
@@ -1198,7 +1288,7 @@ class ChatPushCache {
     return entry.snapshot();
   }
 
-  /// 消息较多时在 isolate 构建时间线，避免进聊天首帧卡死。
+  /// 消息较多时在常驻 isolate 构建时间线，结果直接入缓存，不再在调用方排第二遍。
   Future<List<ChatMessageModel>> timelineForGameAsync(
     String roomId,
     String gameId, {
@@ -1206,19 +1296,10 @@ class ChatPushCache {
   }) async {
     final cacheKey = '$roomId:$gameId:syn=$syntheticSeals';
     _timelineCache.remove(cacheKey);
-    var messages = messagesForGameTimeline(roomId, gameId);
-    if (messages.length > 40) {
-      final payload = {
-        'gameId': gameId,
-        'messages': messages.map(_messageToJson).toList(growable: false),
-      };
-      await compute(buildTimelinePayload, payload);
-      messages = messagesForGameTimeline(roomId, gameId);
-    }
-    final timeline = buildChatTimeline(
+    final messages = messagesForGameTimeline(roomId, gameId);
+    final timeline = await ChatTimelineSorter.sort(
       messages,
       gameId: gameId,
-      syntheticSeals: syntheticSeals,
     );
     final entry = _timelineCache[cacheKey] = _TimelineEntry(timeline);
     return entry.snapshot();
