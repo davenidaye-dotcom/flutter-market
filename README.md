@@ -1,5 +1,8 @@
 # 瑞丰 Flutter App
 
+> **已停发。** 新功能只进 [letou-android](https://github.com/Joe-week/letou-android) 和 [letou-ios](https://github.com/Joe-week/letou-ios)。本仓库只留对照和历史。
+
+
 基于 `D:\老铁` 原型图 1:1 还原的用户端应用，当前为 **UI 阶段**（Mock 数据，预留 API 入口）。
 
 ## 技术栈
